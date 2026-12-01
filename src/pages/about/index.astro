@@ -41,6 +41,7 @@ type Role = {
 	role?: string;
 	current?: boolean;
 	summary: string;
+	metrics?: { value: string; label: string }[];
 	highlights: { text: string; href?: string; linkLabel?: string }[];
 	stack: string[];
 };
@@ -52,6 +53,7 @@ const experience: Role[] = [
 		role: 'Staff AI Engineer',
 		current: true,
 		summary: 'Building production AI systems at one of India’s largest education platforms.',
+		metrics: [{ value: '1M', label: 'Answer-sheet pages graded a month' }],
 		highlights: [
 			{ text: 'Architect and lead LLM grading of handwritten answer sheets with fact checks and feedback, serving 1M pages a month.' },
 			{ text: 'Staff-level ownership of AI engineering: system design, model and serving choices, and evaluation that decides what ships.' },
@@ -73,6 +75,10 @@ const experience: Role[] = [
 		company: 'MarketLane AI',
 		role: 'Founder · in parallel',
 		summary: 'Building the context layer for the stock market: an AI-driven market-intelligence platform for technical analysts and swing traders.',
+		metrics: [
+			{ value: '90%', label: 'Hit rate on top setups' },
+			{ value: '$4.5', label: 'Per 1,000-symbol scan' },
+		],
 		highlights: [
 			{
 				text: 'Built the AI stock-selection service and rebuilt it three times, from one cached LLM call to a verified multi-stage pipeline. The production version hits 90% on top setups for about $4.5 per 1,000-symbol scan.',
@@ -95,6 +101,10 @@ const experience: Role[] = [
 		company: 'Paytm',
 		role: 'Senior Data Scientist',
 		summary: 'Machine learning, deep learning and LLM systems for travel and payments, on data with millions of transactions and users.',
+		metrics: [
+			{ value: '80%', label: 'Fraud captured in the top 0.1% decile' },
+			{ value: '95%+', label: 'Merchant KYC accuracy' },
+		],
 		highlights: [
 			{ text: 'Train waitlist confirmation: predicted the probability that a waitlisted ticket confirms, shown to users at booking time.' },
 			{ text: 'Dynamic flight pricing: models that adjust fares to demand and availability.' },
@@ -108,6 +118,7 @@ const experience: Role[] = [
 		company: 'Meesho',
 		role: 'Data Scientist II',
 		summary: 'Deep learning for trust, safety and search on one of India’s largest e-commerce marketplaces.',
+		metrics: [{ value: '95%+', label: 'Accuracy on prohibited listings' }],
 		highlights: [
 			{ text: 'Built the compliance platform that uses deep learning models to find illegal and prohibited listings across the catalog and block new ones before they go live, with over 95% accuracy.' },
 			{ text: 'Developed a transformer-based search retrieval service that improved how well products match what shoppers search for.' },
@@ -119,6 +130,10 @@ const experience: Role[] = [
 		company: 'Amazon',
 		role: 'Data Scientist · Research Analyst',
 		summary: 'Machine learning and NLP for the product catalog in the US, Italy and Spain marketplaces.',
+		metrics: [
+			{ value: '2.5M', label: 'Products under review moderation' },
+			{ value: '1M', label: 'Product sizes standardized' },
+		],
 		highlights: [
 			{ text: 'Engineered a transformer-based review moderation system over a catalog of 2.5M products. It separates on-topic from off-topic reviews per product so the off-topic ones can be removed.' },
 			{ text: 'Standardized product sizes for 1M products on Amazon Italy and Spain, resolving cases where the description, attributes and images disagree on the size.' },
@@ -136,80 +151,78 @@ const toolkit = [
 	{ group: 'Languages', items: ['Python', 'C++', 'Go', 'Rust', 'Java'] },
 ];
 
+const glance = [
+	{ label: 'Now', value: `${site.role}, PhysicsWallah (PW)` },
+	{ label: 'Before', value: 'Innovaccer, Paytm, Meesho, Amazon' },
+	{ label: 'Founder', value: 'MarketLane AI, built and run solo' },
+	{ label: 'Upstream', value: `${merged} of ${contributions.length} PRs merged`, href: '/open-source/' },
+	{ label: 'Open to', value: 'Full-time roles and consulting' },
+];
+
+const jumps = [
+	{ href: '#approach', label: 'Approach' },
+	{ href: '#experience', label: 'Experience' },
+	{ href: '#story', label: 'Story' },
+	{ href: '#open-source', label: 'Open source' },
+	{ href: '#toolkit', label: 'Toolkit' },
+];
 ---
 
 <BaseLayout title="About" description={site.description}>
 	<main id="main" class="about">
 		<section class="about-hero" aria-labelledby="about-title">
 			<div>
-				<p class="eyebrow">About · {site.role}</p>
+				<p class="avail">Open to full-time roles and consulting</p>
+				<p class="eyebrow">About · {site.role} · {site.yearsExperience} years in production AI</p>
 				<h1 id="about-title" class="display-1">{site.name}</h1>
 				<p class="lede">
 					I build AI systems end to end: agents, retrieval and the inference stack underneath them. {site.yearsExperience} years of shipping ML and LLM products at Amazon, Meesho, Paytm and PhysicsWallah, and a founder’s view of
 					running multiple AI services in production at MarketLane AI.
 				</p>
 				<div class="btn-row">
-					<a class="btn btn-primary" href="#experience">Experience</a>
+					{site.email && <a class="btn btn-primary" href={`mailto:${site.email}`}>Get in touch</a>}
+					{site.linkedin && (
+						<a class="btn" href={site.linkedin} target="_blank" rel="me noopener noreferrer">LinkedIn<span aria-hidden="true"> ↗</span></a>
+					)}
 					<a class="btn" href="/projects/">Case studies</a>
-					{site.email && <a class="btn" href={`mailto:${site.email}`}>Get in touch</a>}
 				</div>
 			</div>
-			<aside class="now-card" aria-label="Right now">
-				<p class="now-label">Right now</p>
+			<aside class="glance" aria-labelledby="glance-title">
+				<p id="glance-title" class="glance-label">At a glance</p>
 				<dl>
-					<div>
-						<dt>Staff AI Engineer</dt>
-						<dd>PhysicsWallah (PW)</dd>
-					</div>
-					<div>
-						<dt>Contributor</dt>
-						<dd><a href="/open-source/">vLLM, llm-d, NVIDIA Dynamo</a></dd>
-					</div>
+					{glance.map((row) => (
+						<div>
+							<dt>{row.label}</dt>
+							<dd>{row.href ? <a href={row.href}>{row.value}</a> : row.value}</dd>
+						</div>
+					))}
 				</dl>
 			</aside>
 		</section>
 
 		<StatStrip items={stats} />
 
-		<section class="section-block bio" aria-labelledby="bio-title">
+		<nav class="jump" aria-label="On this page">
+			<span class="jump-label">On this page</span>
+			{jumps.map((j) => <a href={j.href}>{j.label}</a>)}
+		</nav>
+
+		<section id="approach" class="section-block" aria-labelledby="approach-title">
 			<div class="section-heading">
 				<div>
-					<p class="eyebrow">01 / Story</p>
-					<h2 id="bio-title" class="display-2">How I got here</h2>
+					<p class="eyebrow">01 / Approach</p>
+					<h2 id="approach-title" class="display-2">What you get</h2>
 				</div>
 			</div>
-			<div class="bio-grid">
-				<div class="bio-text">
-					<p>
-						I started at Amazon in 2019, building machine learning and NLP models for the product catalog in three marketplaces (Amazon US, Amazon IT and Amazon ES), and built and scaled the services that served them. That is where I learned
-						what scale does to a model: a 2.5M-product catalog in several languages has a long tail that no demo set captures.
-					</p>
-					<p>
-						At Meesho most of my work was deep learning: models for search and safety, trained and served on Spark
-						and Databricks. I single-handedly built the profanity and non-compliance product identification service, with over 97% accuracy. At Paytm I built machine learning and deep learning systems across travel and payments, from train
-						waitlist prediction and flight pricing to card fraud detection, and a multimodal LLM tool for merchant KYC. My fraud detection service runs across millions of transactions in real time, with an
-						80% fraud capture rate in the top 0.1% decile.
-					</p>
-					<p>
-						Today I am a Staff AI Engineer at PhysicsWallah. Before that I led Core AI projects at Innovaccer. In parallel I build MarketLane AI, a market-intelligence platform
-						for traders. Running it solo means I own the whole system, not just the model: queue-driven workers across AWS and GCP,
-						tracing, alerting, SLOs and every dollar of the cloud bill.
-					</p>
-					<p>
-						That pulled me down the stack. I now contribute to vLLM, llm-d and NVIDIA Dynamo on inference.
-						I like hard problems that need both research rigour and solid engineering, and I like fixing them at the root and
-						building features that make an impact.
-					</p>
-				</div>
-				<ul class="principles">
-					{principles.map((p) => (
-						<li>
-							<h3>{p.title}</h3>
-							<p>{p.text}</p>
-						</li>
-					))}
-				</ul>
-			</div>
+			<ol class="principles">
+				{principles.map((p, i) => (
+					<li>
+						<span class="principle-num" aria-hidden="true">{String(i + 1).padStart(2, '0')}</span>
+						<h3>{p.title}</h3>
+						<p>{p.text}</p>
+					</li>
+				))}
+			</ol>
 		</section>
 
 		<section id="experience" class="section-block" aria-labelledby="experience-title">
@@ -229,6 +242,16 @@ const toolkit = [
 								{job.role && <span class="job-role">{job.role}</span>}
 							</h3>
 							<p class="job-summary">{job.summary}</p>
+							{job.metrics && (
+								<dl class="job-metrics">
+									{job.metrics.map((m) => (
+										<div>
+											<dt>{m.label}</dt>
+											<dd>{m.value}</dd>
+										</div>
+									))}
+								</dl>
+							)}
 							<ul class="job-highlights">
 								{job.highlights.map((h) => (
 									<li>
@@ -251,14 +274,50 @@ const toolkit = [
 			</ol>
 		</section>
 
-		<section class="section-block" aria-labelledby="oss-title">
+		<section id="story" class="section-block bio" aria-labelledby="bio-title">
 			<div class="section-heading">
 				<div>
-					<p class="eyebrow">03 / Open source</p>
+					<p class="eyebrow">03 / Story</p>
+					<h2 id="bio-title" class="display-2">How I got here</h2>
+				</div>
+			</div>
+			<div class="bio-text">
+				<p>
+					I started at Amazon in 2019, building machine learning and NLP models for the product catalog in three marketplaces (Amazon US, Amazon IT and Amazon ES), and built and scaled the services that served them. That is where I learned
+					what scale does to a model: a 2.5M-product catalog in several languages has a long tail that no demo set captures.
+				</p>
+				<p>
+					At Meesho most of my work was deep learning: models for search and safety, trained and served on Spark
+					and Databricks. I single-handedly built the profanity and non-compliance product identification service, with over 97% accuracy. At Paytm I built machine learning and deep learning systems across travel and payments, from train
+					waitlist prediction and flight pricing to card fraud detection, and a multimodal LLM tool for merchant KYC. My fraud detection service runs across millions of transactions in real time, with an
+					80% fraud capture rate in the top 0.1% decile.
+				</p>
+				<p>
+					Today I am a Staff AI Engineer at PhysicsWallah. Before that I led Core AI projects at Innovaccer. In parallel I build MarketLane AI, a market-intelligence platform
+					for traders. Running it solo means I own the whole system, not just the model: queue-driven workers across AWS and GCP,
+					tracing, alerting, SLOs and every dollar of the cloud bill.
+				</p>
+				<p>
+					That pulled me down the stack. I now contribute to vLLM, llm-d and NVIDIA Dynamo on inference.
+					I like hard problems that need both research rigour and solid engineering, and I like fixing them at the root and
+					building features that make an impact.
+				</p>
+			</div>
+		</section>
+
+		<section id="open-source" class="section-block" aria-labelledby="oss-title">
+			<div class="section-heading">
+				<div>
+					<p class="eyebrow">04 / Open source</p>
 					<h2 id="oss-title" class="display-2">Working upstream</h2>
 				</div>
 				<a class="section-link" href="/open-source/">All {contributions.length} contributions →</a>
 			</div>
+			<dl class="oss-stats">
+				<div><dt>Pull requests</dt><dd>{contributions.length}</dd></div>
+				<div><dt>Merged upstream</dt><dd>{merged}</dd></div>
+				<div><dt>Repositories</dt><dd>{repositories}</dd></div>
+			</dl>
 			<div class="oss-grid">
 				<p class="oss-text">
 					I contribute to the open-source LLM serving stack, on the problems that only show up under real traffic: request
@@ -274,10 +333,10 @@ const toolkit = [
 			</div>
 		</section>
 
-		<section class="section-block" aria-labelledby="toolkit-title">
+		<section id="toolkit" class="section-block" aria-labelledby="toolkit-title">
 			<div class="section-heading">
 				<div>
-					<p class="eyebrow">04 / Toolkit</p>
+					<p class="eyebrow">05 / Toolkit</p>
 					<h2 id="toolkit-title" class="display-2">What I work with</h2>
 				</div>
 			</div>
@@ -296,13 +355,13 @@ const toolkit = [
 		<section class="section-block" aria-labelledby="education-title">
 			<div class="section-heading">
 				<div>
-					<p class="eyebrow">05 / Education</p>
+					<p class="eyebrow">06 / Education</p>
 					<h2 id="education-title" class="display-2">Education</h2>
 				</div>
 			</div>
-			<div class="job edu">
+			<div class="edu">
 				<p class="job-period">2015 – 2019</p>
-				<div class="job-body">
+				<div>
 					<h3 class="job-title">International Institute of Information Technology, Bhubaneswar</h3>
 					<p class="job-summary">Bachelor of Technology in Computer Science and Engineering</p>
 				</div>
@@ -315,71 +374,134 @@ const toolkit = [
 
 <style>
 	.about { padding-bottom: 120px; }
+	.about section[id] { scroll-margin-top: 24px; }
 
 	.about-hero {
 		display: grid;
-		grid-template-columns: minmax(0, 1.5fr) minmax(280px, 1fr);
+		grid-template-columns: minmax(0, 1.45fr) minmax(300px, 1fr);
 		gap: 48px 72px;
-		align-items: end;
-		padding: clamp(48px, 7vw, 88px) 0 clamp(40px, 5vw, 56px);
+		align-items: center;
+		padding: clamp(40px, 6vw, 72px) 0 clamp(40px, 5vw, 56px);
 	}
 	.about-hero .lede { max-width: 600px; }
 
-	.now-card {
-		padding: 24px;
-		border: 1px solid var(--line);
-		border-radius: 14px;
-		background: var(--paper-2);
-	}
-	.now-label {
+	.avail {
 		display: inline-flex;
 		align-items: center;
-		gap: 8px;
-		margin: 0 0 16px;
-		color: var(--muted);
+		gap: 10px;
+		margin: 0 0 22px;
+		padding: 6px 14px 6px 12px;
+		border: 1px solid var(--line-strong);
+		border-radius: 999px;
+		color: var(--ink);
 		font: 500 11px/1.5 var(--font-mono);
-		letter-spacing: 0.08em;
+		letter-spacing: 0.06em;
 		text-transform: uppercase;
 	}
-	.now-label::before {
+	.avail::before {
 		content: '';
+		flex: none;
 		width: 8px;
 		height: 8px;
 		border-radius: 50%;
 		background: var(--accent-deep);
-		box-shadow: 0 0 0 4px var(--accent);
+		box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 55%, transparent);
 	}
-	.now-card dl { display: grid; gap: 14px; margin: 0; }
-	.now-card dl > div + div { padding-top: 14px; border-top: 1px solid var(--line); }
-	.now-card dt { font-weight: 700; font-size: 15px; letter-spacing: -0.01em; }
-	.now-card dd { margin: 2px 0 0; color: var(--ink-soft); font-size: 14px; }
-	.now-card a { color: var(--ink); }
 
-	.bio-grid {
+	.glance {
+		padding: 28px;
+		border: 1px solid var(--panel);
+		border-radius: 20px;
+		background: var(--panel);
+		color: var(--panel-ink);
+	}
+	.glance-label {
+		margin: 0 0 8px;
+		color: var(--accent);
+		font: 500 11px/1.5 var(--font-mono);
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+	}
+	.glance dl { margin: 0; }
+	.glance dl > div {
 		display: grid;
-		grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
-		gap: 48px 72px;
-		align-items: start;
+		grid-template-columns: 84px minmax(0, 1fr);
+		gap: 12px;
+		align-items: baseline;
+		padding: 13px 0;
+		border-bottom: 1px solid color-mix(in srgb, var(--panel-ink) 16%, transparent);
 	}
-	.bio-text p { margin: 0 0 20px; color: var(--ink-soft); font-size: 17px; line-height: 1.7; text-wrap: pretty; }
-	.bio-text p:first-child { color: var(--ink); font-size: 19px; line-height: 1.6; }
-	.principles { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
-	.principles li { padding: 20px 0 22px; border-bottom: 1px solid var(--line); }
-	.principles h3 { margin: 0 0 6px; font-size: 17px; font-weight: 700; letter-spacing: -0.015em; }
-	.principles h3::before { content: '→ '; color: var(--accent-deep); }
-	.principles p { margin: 0; color: var(--ink-soft); font-size: 15px; line-height: 1.6; }
+	.glance dl > div:last-child { padding-bottom: 0; border-bottom: 0; }
+	.glance dt {
+		color: color-mix(in srgb, var(--panel-ink) 62%, transparent);
+		font: 500 11px/1.5 var(--font-mono);
+		letter-spacing: 0.06em;
+		text-transform: uppercase;
+	}
+	.glance dd { margin: 0; font-size: 15px; font-weight: 600; line-height: 1.45; letter-spacing: -0.01em; }
+	.glance a { color: inherit; text-decoration-color: var(--accent); }
+	.glance :focus-visible { outline-color: var(--accent); }
+	:global([data-theme='dark']) .glance { border-color: var(--line); }
+	@media (prefers-color-scheme: dark) {
+		:global(:root:not([data-theme='light'])) .glance { border-color: var(--line); }
+	}
 
-	.timeline { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+	.jump {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
+		padding: 20px 0 28px;
+		font: 500 12px/1.4 var(--font-mono);
+	}
+	.jump-label { margin-right: 8px; color: var(--muted); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; }
+	.jump a {
+		padding: 7px 13px;
+		border: 1px solid var(--line);
+		border-radius: 999px;
+		color: var(--ink-soft);
+		text-decoration: none;
+		transition: border-color 0.15s, color 0.15s, background-color 0.15s;
+	}
+	.jump a:hover { border-color: var(--ink); background: var(--paper-2); color: var(--ink); }
+
+	.principles {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		gap: 16px;
+		margin: 0;
+		padding: 0;
+		list-style: none;
+	}
+	.principles li {
+		padding: 26px 28px 28px;
+		border: 1px solid var(--line);
+		border-radius: 16px;
+		background: var(--paper-2);
+		transition: border-color 0.15s;
+	}
+	.principles li:hover { border-color: var(--line-strong); }
+	.principle-num {
+		display: inline-block;
+		margin-bottom: 18px;
+		padding: 2px 8px;
+		border-radius: 6px;
+		background: var(--accent);
+		color: var(--on-accent);
+		font: 500 11px/1.6 var(--font-mono);
+		letter-spacing: 0.04em;
+	}
+	.principles h3 { margin: 0 0 8px; font-size: 20px; font-weight: 700; line-height: 1.25; letter-spacing: -0.02em; }
+	.principles p { margin: 0; color: var(--ink-soft); font-size: 15px; line-height: 1.6; text-wrap: pretty; }
+
+	.timeline { margin: 0; padding: 0; list-style: none; }
 	.job {
-		position: relative;
 		display: grid;
-		grid-template-columns: 180px minmax(0, 1fr);
-		gap: 8px 48px;
-		padding: 32px 0 36px;
-		border-bottom: 1px solid var(--line);
+		grid-template-columns: 150px minmax(0, 1fr);
+		gap: 0 40px;
 	}
 	.job-period {
-		margin: 4px 0 0;
+		margin: 7px 0 0;
 		color: var(--muted);
 		font: 500 12px/1.5 var(--font-mono);
 		letter-spacing: 0.04em;
@@ -388,16 +510,38 @@ const toolkit = [
 	.job-current .job-period { color: var(--ink); }
 	.job-current .job-period::after {
 		content: 'Current';
-		display: inline-block;
-		margin-left: 8px;
-		padding: 1px 7px;
+		display: block;
+		width: fit-content;
+		margin-top: 6px;
+		padding: 1px 8px;
 		border-radius: 999px;
 		background: var(--accent);
 		color: var(--on-accent);
 		font-size: 10px;
-		vertical-align: 1px;
 	}
-	.job-body { max-width: 760px; }
+	.job-body {
+		position: relative;
+		padding: 0 0 48px 36px;
+		border-left: 1px solid var(--line-strong);
+	}
+	.job:last-child .job-body { padding-bottom: 4px; }
+	.job-body::before {
+		content: '';
+		position: absolute;
+		left: -7px;
+		top: 9px;
+		width: 13px;
+		height: 13px;
+		border: 2px solid var(--line-strong);
+		border-radius: 50%;
+		background: var(--paper);
+	}
+	.job-current .job-body::before {
+		border-color: var(--accent-deep);
+		background: var(--accent);
+		box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 45%, transparent);
+	}
+	.job-body > * { max-width: 760px; }
 	.job-title {
 		display: flex;
 		flex-wrap: wrap;
@@ -410,7 +554,21 @@ const toolkit = [
 		letter-spacing: -0.025em;
 	}
 	.job-role { color: var(--muted); font: 500 13px/1.4 var(--font-mono); letter-spacing: 0.02em; }
-	.job-summary { margin: 0 0 16px; color: var(--ink); font-size: 17px; line-height: 1.6; }
+	.job-summary { margin: 0 0 18px; color: var(--ink); font-size: 17px; line-height: 1.6; text-wrap: pretty; }
+	.job-metrics { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 20px; }
+	.job-metrics > div {
+		display: flex;
+		flex-direction: column-reverse;
+		justify-content: flex-end;
+		gap: 6px;
+		min-width: 168px;
+		padding: 14px 18px 13px;
+		border: 1px solid var(--line);
+		border-radius: 12px;
+		background: var(--paper-2);
+	}
+	.job-metrics dd { margin: 0; font-size: 28px; font-weight: 700; line-height: 1; letter-spacing: -0.03em; }
+	.job-metrics dt { color: var(--muted); font: 500 10.5px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; }
 	.job-highlights { display: grid; gap: 10px; margin: 0 0 20px; padding: 0; list-style: none; }
 	.job-highlights li {
 		position: relative;
@@ -431,20 +589,58 @@ const toolkit = [
 		outline: 1px solid var(--accent-deep);
 	}
 	.job-link { color: var(--ink); font: 500 12px var(--font-mono); white-space: nowrap; }
-	.edu { border-top: 1px solid var(--line); }
-	.edu .job-summary { margin: 0; color: var(--ink-soft); }
 
+	.bio-text { columns: 2; column-gap: 72px; }
+	.bio-text p {
+		margin: 0 0 20px;
+		color: var(--ink-soft);
+		font-size: 16px;
+		line-height: 1.7;
+		text-wrap: pretty;
+		break-inside: avoid;
+	}
+	.bio-text p:first-child {
+		column-span: all;
+		max-width: 860px;
+		margin-bottom: 32px;
+		color: var(--ink);
+		font-size: clamp(18px, 1.9vw, 22px);
+		font-weight: 500;
+		line-height: 1.55;
+		letter-spacing: -0.01em;
+	}
+	.bio-text p:last-child { margin-bottom: 0; }
+
+	.oss-stats {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 16px;
+		margin: 0 0 40px;
+	}
+	.oss-stats > div {
+		display: flex;
+		flex-direction: column-reverse;
+		justify-content: flex-end;
+		gap: 8px;
+		padding: 20px 24px;
+		border: 1px solid var(--line);
+		border-radius: 16px;
+		background: var(--paper-2);
+	}
+	.oss-stats dd { margin: 0; font-size: clamp(30px, 3.6vw, 44px); font-weight: 700; line-height: 1; letter-spacing: -0.03em; }
+	.oss-stats dt { color: var(--muted); font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; }
 	.oss-grid {
 		display: grid;
 		grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
 		gap: 32px 72px;
 		align-items: start;
 	}
-	.oss-text { margin: 0; color: var(--ink-soft); font-size: 17px; line-height: 1.7; }
+	.oss-text { margin: 0; color: var(--ink-soft); font-size: 17px; line-height: 1.7; text-wrap: pretty; }
 	.oss-repos { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
 	.oss-repos li {
 		display: flex;
 		flex-wrap: wrap;
+		align-items: baseline;
 		justify-content: space-between;
 		gap: 4px 16px;
 		padding: 16px 0;
@@ -469,14 +665,35 @@ const toolkit = [
 	}
 	.toolkit .chip { padding: 6px 11px; color: var(--ink); font-size: 12px; }
 
+	.edu {
+		display: grid;
+		grid-template-columns: 150px minmax(0, 1fr);
+		gap: 8px 40px;
+		padding: 28px 0 0;
+		border-top: 1px solid var(--line);
+	}
+	.edu .job-summary { margin: 0; color: var(--ink-soft); }
+
 	@media (max-width: 900px) {
-		.about-hero, .bio-grid, .oss-grid { grid-template-columns: 1fr; }
-		.about-hero { align-items: start; }
+		.about-hero, .oss-grid { grid-template-columns: 1fr; }
+		.bio-text { columns: 1; }
+	}
+	@media (max-width: 760px) {
+		.principles { grid-template-columns: 1fr; }
+		.job, .edu { grid-template-columns: 1fr; }
+		.job-period { margin: 0 0 10px; }
+		.job-current .job-period::after { display: inline-block; margin: 0 0 0 8px; vertical-align: 1px; }
+		.job-body { padding: 0 0 28px; border-left: 0; }
+		.job-body::before { display: none; }
+		.job + .job { padding-top: 28px; border-top: 1px solid var(--line); }
+		.job-metrics > div { flex: 1 1 140px; min-width: 0; }
 	}
 	@media (max-width: 640px) {
 		.about { padding-bottom: 80px; }
-		.job { grid-template-columns: 1fr; padding: 24px 0 28px; }
+		.glance { padding: 22px; }
+		.principles li { padding: 22px; }
+		.oss-stats { gap: 8px; }
+		.oss-stats > div { padding: 14px; }
 		.toolkit { grid-template-columns: 1fr; }
-		.bio-text p:first-child { font-size: 17px; }
 	}
 </style>
