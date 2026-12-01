@@ -35,6 +35,29 @@ const principles = [
 	},
 ];
 
+const leadership = [
+	{
+		where: 'PhysicsWallah · Staff AI Engineer',
+		title: 'Setting technical direction',
+		text: 'I own the architecture for LLM grading of handwritten answer sheets at 1M pages a month. I write the design, choose the models and the serving path, and set the evaluation bar that the engineers building on it ship against.',
+	},
+	{
+		where: 'Innovaccer · Lead AI Engineer',
+		title: 'Leading a hard problem through a team',
+		text: 'I led text-to-SQL as a team problem, not a solo build. I split it into retrieval, generation, validation and evaluation so engineers could own each part, and reviewed the designs and results that decided what went to production.',
+	},
+	{
+		where: 'vLLM · llm-d · NVIDIA Dynamo',
+		title: 'Influence without authority',
+		text: `Upstream, nothing merges because of a title. ${merged} of my ${contributions.length} pull requests across ${repositories} repositories are merged, each one worked through with maintainers at other companies on the root cause, the design and the test.`,
+	},
+	{
+		where: 'Every project',
+		title: 'Decisions other people can reuse',
+		text: 'I write down what was tried, what was rejected and why. Every case study and contribution on this site has a write-up with the evidence, so the next engineer starts from the conclusion and does not repeat the experiment.',
+	},
+];
+
 type Role = {
 	period: string;
 	company: string;
@@ -67,6 +90,7 @@ const experience: Role[] = [
 		summary: 'Led text-to-SQL for a healthcare data platform: plain-language questions answered with correct, safe SQL over large and complex schemas.',
 		highlights: [
 			{ text: 'Owned the text-to-SQL problem end to end: schema and context retrieval, query generation, validation before execution, and evaluation of correctness on real questions.' },
+			{ text: 'Set the technical direction and led the engineers working on it: split the work into parallel tracks, reviewed designs, and made the evaluation set the shared bar for every change.' },
 		],
 		stack: ['LLMs', 'Text-to-SQL', 'LangGraph', 'RAG', 'Langfuse', 'Python', 'SQL'],
 	},
@@ -161,6 +185,7 @@ const glance = [
 
 const jumps = [
 	{ href: '#approach', label: 'Approach' },
+	{ href: '#leadership', label: 'Leadership' },
 	{ href: '#experience', label: 'Experience' },
 	{ href: '#story', label: 'Story' },
 	{ href: '#open-source', label: 'Open source' },
@@ -225,10 +250,33 @@ const jumps = [
 			</ol>
 		</section>
 
+		<section id="leadership" class="section-block" aria-labelledby="leadership-title">
+			<div class="section-heading">
+				<div>
+					<p class="eyebrow">02 / Leadership</p>
+					<h2 id="leadership-title" class="display-2">Beyond my own code</h2>
+				</div>
+			</div>
+			<p class="lead-intro">
+				Staff work is measured by what other people ship. This is how I set direction, lead through other engineers and change how teams make decisions.
+			</p>
+			<ul class="lead-list">
+				{leadership.map((item) => (
+					<li>
+						<p class="lead-where">{item.where}</p>
+						<div>
+							<h3>{item.title}</h3>
+							<p>{item.text}</p>
+						</div>
+					</li>
+				))}
+			</ul>
+		</section>
+
 		<section id="experience" class="section-block" aria-labelledby="experience-title">
 			<div class="section-heading">
 				<div>
-					<p class="eyebrow">02 / Experience</p>
+					<p class="eyebrow">03 / Experience</p>
 					<h2 id="experience-title" class="display-2">Where I’ve built</h2>
 				</div>
 			</div>
@@ -277,7 +325,7 @@ const jumps = [
 		<section id="story" class="section-block bio" aria-labelledby="bio-title">
 			<div class="section-heading">
 				<div>
-					<p class="eyebrow">03 / Story</p>
+					<p class="eyebrow">04 / Story</p>
 					<h2 id="bio-title" class="display-2">How I got here</h2>
 				</div>
 			</div>
@@ -308,7 +356,7 @@ const jumps = [
 		<section id="open-source" class="section-block" aria-labelledby="oss-title">
 			<div class="section-heading">
 				<div>
-					<p class="eyebrow">04 / Open source</p>
+					<p class="eyebrow">05 / Open source</p>
 					<h2 id="oss-title" class="display-2">Working upstream</h2>
 				</div>
 				<a class="section-link" href="/open-source/">All {contributions.length} contributions →</a>
@@ -336,7 +384,7 @@ const jumps = [
 		<section id="toolkit" class="section-block" aria-labelledby="toolkit-title">
 			<div class="section-heading">
 				<div>
-					<p class="eyebrow">05 / Toolkit</p>
+					<p class="eyebrow">06 / Toolkit</p>
 					<h2 id="toolkit-title" class="display-2">What I work with</h2>
 				</div>
 			</div>
@@ -355,7 +403,7 @@ const jumps = [
 		<section class="section-block" aria-labelledby="education-title">
 			<div class="section-heading">
 				<div>
-					<p class="eyebrow">06 / Education</p>
+					<p class="eyebrow">07 / Education</p>
 					<h2 id="education-title" class="display-2">Education</h2>
 				</div>
 			</div>
@@ -493,6 +541,26 @@ const jumps = [
 	}
 	.principles h3 { margin: 0 0 8px; font-size: 20px; font-weight: 700; line-height: 1.25; letter-spacing: -0.02em; }
 	.principles p { margin: 0; color: var(--ink-soft); font-size: 15px; line-height: 1.6; text-wrap: pretty; }
+
+	.lead-intro { max-width: 760px; margin: -12px 0 36px; color: var(--ink-soft); font-size: clamp(17px, 1.6vw, 19px); line-height: 1.6; text-wrap: pretty; }
+	.lead-list { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+	.lead-list li {
+		display: grid;
+		grid-template-columns: 260px minmax(0, 1fr);
+		gap: 8px 40px;
+		padding: 26px 0 28px;
+		border-bottom: 1px solid var(--line);
+	}
+	.lead-where {
+		margin: 5px 0 0;
+		color: var(--muted);
+		font: 500 11px/1.5 var(--font-mono);
+		letter-spacing: 0.06em;
+		text-transform: uppercase;
+	}
+	.lead-list h3 { margin: 0 0 8px; font-size: clamp(20px, 2vw, 24px); font-weight: 700; line-height: 1.2; letter-spacing: -0.02em; }
+	.lead-list h3::before { content: '→ '; color: var(--accent-deep); }
+	.lead-list div p { max-width: 720px; margin: 0; color: var(--ink-soft); font-size: 16px; line-height: 1.65; text-wrap: pretty; }
 
 	.timeline { margin: 0; padding: 0; list-style: none; }
 	.job {
@@ -670,7 +738,8 @@ const jumps = [
 	}
 	@media (max-width: 760px) {
 		.principles { grid-template-columns: 1fr; }
-		.job, .edu { grid-template-columns: 1fr; }
+		.job, .edu, .lead-list li { grid-template-columns: 1fr; }
+		.lead-where { margin: 0; }
 		.job-period { margin: 0 0 10px; }
 		.job-current .job-period::after { display: inline-block; margin: 0 0 0 8px; vertical-align: 1px; }
 		.job-body { padding: 0 0 28px; border-left: 0; }
