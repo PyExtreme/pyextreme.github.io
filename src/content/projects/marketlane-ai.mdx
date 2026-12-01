@@ -1,7 +1,7 @@
 ---
 title: "MarketLane AI"
 headline: "Three generations of an LLM stock-scan pipeline"
-description: "AI-native market intelligence for NSE equities: how the daily scan went from one cached LLM call to a verified multi-stage pipeline, and why the middle generation ships."
+description: "AI-native market intelligence for NSE equities: how the daily scan went from one cached LLM call to a verified multi-agent pipeline, and why the middle generation ships."
 lede: "MarketLane scans the NSE every day for high-quality swing setups. The scan pipeline has been rebuilt three times. Each generation moved accuracy, cost and latency in different directions, and the one in production is the one that balances all three."
 year: 2026
 updated: "2026-11-03"
@@ -72,7 +72,7 @@ It worked well enough to ship, with a hit rate of 81 to 85%. Its ceiling was str
 
 ## v1: discover, analyze, validate, criticize
 
-The second generation splits those responsibilities into stages, each with one job and the cheapest model that can do it.
+The second generation splits those responsibilities across separate agents, each with one job and the cheapest model that can do it, with deterministic code between them.
 
 ```text
 Deterministic prefilter            code      universe → ~100
@@ -131,7 +131,7 @@ Deterministic resolver → universe barrier → deterministic ranking → option
 The important design choices are the ones that keep authority out of the models.
 
 * **Evidence is immutable and addressable.** Every fact gets an ID with a value, unit, source and availability time. A claim must reference the facts that support it, and the verifier resolves those references rather than trusting that they exist.
-* **Roles are typed calls, not autonomous agents.** Each role has its own prompt, schema and authority. Agents cannot browse, call tools, amend evidence or see credentials. There is no open-ended debate loop.
+* **Each role is a separate agent.** The technical, fundamental, risk-manager, critic and verifier agents each have their own prompt, schema, model and authority, and work independently from the sealed evidence bundle. Agents cannot browse, call tools, amend evidence or see credentials. There is no open-ended debate loop.
 * **Critic findings have no veto until verified.** A fabricated criticism is marked refuted and cannot suppress a candidate just because it was labelled critical.
 * **Ranking never comes from an LLM.** Models propose categorical rubric labels with evidence. Code validates the prerequisites, maps labels to points, applies penalties for verified concerns, and sorts with deterministic tie-breaks. Missing data excludes a candidate rather than being scored as zero.
 * **Point-in-time discipline.** Fundamentals and events must have been publicly available before the cutoff. Retrieval time is not proof of historical availability.
@@ -157,7 +157,7 @@ Most of the cost and latency wins came from deciding **what not to send to a mod
 * **Setup gate before the expensive stages.** A deterministic check on setup state drops candidates that cannot be actionable yet, so the multimodal analyst and critic only run where they can change the answer. This alone halves v1's average per-symbol time.
 * **Right-size every stage.** The screen and the critic run on a small model. The multimodal analyst is the only stage that needs chart vision. Reasoning-heavy synthesis is the only stage that needs the large model.
 * **Batch the recall screen, retry only the gaps.** Stage one evaluates candidates in batches. One malformed result retries one candidate, never the batch.
-* **Fundamentals after the technical pass.** In v2, running the fundamental agent only for candidates that pass the technical gate cuts projected wall clock by more than half with no change in ranking for the survivors.
+* **Fundamentals after the technical pass.** In v2, running the fundamental agent only for candidates that pass the technical gate cuts wall clock by more than half with no change in ranking for the survivors.
 * **Cache on the data snapshot, not the symbol.** A cache key is the candidate plus the market snapshot plus the feature and prompt versions. A new candle invalidates the analysis; a re-run on the same snapshot is free.
 * **Prompt caching and compact context.** Stable instructions and rubrics sit in the cached prefix; the per-candidate packet is the only variable part.
 * **Bounded concurrency.** Candidate-level parallelism behind a semaphore sized to provider quotas, with two workers per scan in production.
@@ -293,7 +293,7 @@ Model providers are treated as external dependencies. Document text, uploaded no
 
 ## What is next
 
-The near-term work is on v1: finishing the setup-gate rollout, moving the correction step to the small model where the validator's feedback is purely numeric, and tightening the web-search policy. In parallel, v2's shadow evaluation is collecting enough prospective data to decide whether its fundamental and risk dimensions earn their cost. Longer term, the evidence-and-ranking machinery from v2 is the foundation for portfolio-level reasoning and for connecting the scan to [MarketLane Research](/projects/marketlane-research-rag/), where filings and earnings material are retrieved as cited evidence.
+The near-term work is on v1: moving the correction step to the small model where the validator's feedback is purely numeric, and tightening the web-search policy. In parallel, v2's shadow evaluation is collecting enough prospective data to decide whether its fundamental and risk dimensions earn their cost. Longer term, the evidence-and-ranking machinery from v2 is the foundation for portfolio-level reasoning and for connecting the scan to [MarketLane Research](/projects/marketlane-research-rag/), where filings and earnings material are retrieved as cited evidence.
 
 ## Related project
 
