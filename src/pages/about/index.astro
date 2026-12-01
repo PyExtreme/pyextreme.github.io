@@ -53,6 +53,7 @@ const experience: Role[] = [
 		current: true,
 		summary: 'Building production AI systems at one of India’s largest education platforms.',
 		highlights: [
+			{ text: 'Architect and lead LLM grading of handwritten answer sheets with fact checks and feedback, serving 1M pages a month.' },
 			{ text: 'Staff-level ownership of AI engineering: system design, model and serving choices, and evaluation that decides what ships.' },
 		],
 		stack: ['LLMs', 'Agentic AI', 'RAG', 'Python'],
@@ -64,7 +65,6 @@ const experience: Role[] = [
 		summary: 'Led text-to-SQL for a healthcare data platform: plain-language questions answered with correct, safe SQL over large and complex schemas.',
 		highlights: [
 			{ text: 'Owned the text-to-SQL problem end to end: schema and context retrieval, query generation, validation before execution, and evaluation of correctness on real questions.' },
-			{ text: 'Treated accuracy as a measured property, with test sets and regression checks, so model and prompt changes are shipped on evidence.' },
 		],
 		stack: ['LLMs', 'Text-to-SQL', 'LangGraph', 'RAG', 'Langfuse', 'Python', 'SQL'],
 	},
@@ -75,7 +75,7 @@ const experience: Role[] = [
 		summary: 'Building the context layer for the stock market: an AI-driven market-intelligence platform for technical analysts and swing traders.',
 		highlights: [
 			{
-				text: 'Built the AI stock-selection service and rebuilt it three times, from one cached LLM call to a verified multi-stage pipeline. The production version hits 90% on top setups for about $4.5 per 100-symbol scan.',
+				text: 'Built the AI stock-selection service and rebuilt it three times, from one cached LLM call to a verified multi-stage pipeline. The production version hits 90% on top setups for about $4.5 per 1,000-symbol scan.',
 				href: '/projects/marketlane-ai/',
 				linkLabel: 'Case study',
 			},
@@ -98,8 +98,8 @@ const experience: Role[] = [
 		highlights: [
 			{ text: 'Train waitlist confirmation: predicted the probability that a waitlisted ticket confirms, shown to users at booking time.' },
 			{ text: 'Dynamic flight pricing: models that adjust fares to demand and availability.' },
-			{ text: 'Credit and debit card fraud detection on high-volume, real-time transaction streams.' },
-			{ text: 'Multimodal LLM tool for shopkeeper KYC: reads documents and storefront images to verify merchants and cut manual review.' },
+			{ text: 'Credit and debit card fraud detection across millions of transactions in real time, with an 80% fraud capture rate in the top 0.1% decile.' },
+			{ text: 'Multimodal LLM tool for shopkeeper KYC: reads documents and storefront images to verify merchants and cut manual review, with over 95% accuracy.' },
 		],
 		stack: ['PyTorch', 'Multimodal LLMs', 'PySpark', 'Airflow', 'Triton', 'Kubernetes', 'AWS'],
 	},
@@ -109,7 +109,7 @@ const experience: Role[] = [
 		role: 'Data Scientist II',
 		summary: 'Deep learning for trust, safety and search on one of India’s largest e-commerce marketplaces.',
 		highlights: [
-			{ text: 'Built the compliance platform that uses deep learning models to find illegal and prohibited listings across the catalog and block new ones before they go live.' },
+			{ text: 'Built the compliance platform that uses deep learning models to find illegal and prohibited listings across the catalog and block new ones before they go live, with over 95% accuracy.' },
 			{ text: 'Developed a transformer-based search retrieval service that improved how well products match what shoppers search for.' },
 		],
 		stack: ['PySpark', 'Databricks', 'TensorFlow', 'PyTorch', 'Transformers', 'Milvus'],
@@ -130,7 +130,7 @@ const experience: Role[] = [
 const toolkit = [
 	{ group: 'AI and GenAI', items: ['LLMs', 'Agentic AI', 'RAG', 'Text-to-SQL', 'NLP', 'Multimodal AI', 'PyTorch', 'TensorFlow', 'Keras'] },
 	{ group: 'Agents and LLMOps', items: ['LangGraph', 'Langfuse', 'Arize Phoenix', 'OpenTelemetry', 'Evaluation design'] },
-	{ group: 'Inference and serving', items: ['vLLM', 'llm-d', 'NVIDIA Dynamo', 'Triton', 'Truefoundry'] },
+	{ group: 'Inference and serving', items: ['vLLM', 'llm-d', 'NVIDIA Dynamo', 'LiteLLM', 'Triton', 'Truefoundry'] },
 	{ group: 'Infra and ops', items: ['AWS', 'GCP', 'Kubernetes', 'Docker', 'Airflow', 'Grafana', 'CloudWatch', 'CI/CD'] },
 	{ group: 'Data', items: ['PySpark', 'Databricks', 'SQL', 'PostgreSQL + pgvector', 'Milvus', 'Distributed ML'] },
 	{ group: 'Languages', items: ['Python', 'C++', 'Go', 'Rust', 'Java'] },
@@ -145,8 +145,8 @@ const toolkit = [
 				<p class="eyebrow">About · {site.role}</p>
 				<h1 id="about-title" class="display-1">{site.name}</h1>
 				<p class="lede">
-					I build AI systems end to end: agents, retrieval and the inference stack underneath them. {site.yearsExperience} years of shipping ML and LLM products at Amazon, Meesho, Paytm, Innovaccer and PhysicsWallah, and a founder’s view of
-					running one in production at MarketLane AI.
+					I build AI systems end to end: agents, retrieval and the inference stack underneath them. {site.yearsExperience} years of shipping ML and LLM products at Amazon, Meesho, Paytm and PhysicsWallah, and a founder’s view of
+					running multiple AI services in production at MarketLane AI.
 				</p>
 				<div class="btn-row">
 					<a class="btn btn-primary" href="#experience">Experience</a>
@@ -181,23 +181,24 @@ const toolkit = [
 			<div class="bio-grid">
 				<div class="bio-text">
 					<p>
-						I started at Amazon in 2019, building machine learning and NLP models for the product catalog in three marketplaces. That is where I learned
+						I started at Amazon in 2019, building machine learning and NLP models for the product catalog in three marketplaces (Amazon US, Amazon IT and Amazon ES), and built and scaled the services that served them. That is where I learned
 						what scale does to a model: a 2.5M-product catalog in several languages has a long tail that no demo set captures.
 					</p>
 					<p>
-						At Meesho most of my work was deep learning: models for trust and safety and for search, trained and served on Spark
-						and Databricks. At Paytm I built machine learning and deep learning systems across travel and payments, from train
-						waitlist prediction and flight pricing to card fraud detection, and a multimodal LLM tool for merchant KYC.
+						At Meesho most of my work was deep learning: models for search and safety, trained and served on Spark
+						and Databricks. I single-handedly built the profanity and non-compliance product identification service, with over 97% accuracy. At Paytm I built machine learning and deep learning systems across travel and payments, from train
+						waitlist prediction and flight pricing to card fraud detection, and a multimodal LLM tool for merchant KYC. My fraud detection service runs across millions of transactions in real time, with an
+						80% fraud capture rate in the top 0.1% decile.
 					</p>
 					<p>
-						Today I am a Staff AI Engineer at PhysicsWallah. Before that I led text-to-SQL work at Innovaccer. In parallel I build MarketLane AI, a market-intelligence platform
-						for traders. Running a product alone meant owning everything around the model too: queues and workers, two clouds,
-						tracing, alerting and the cloud bill.
+						Today I am a Staff AI Engineer at PhysicsWallah. Before that I led Core AI projects at Innovaccer. In parallel I build MarketLane AI, a market-intelligence platform
+						for traders. Running it solo means I own the whole system, not just the model: queue-driven workers across AWS and GCP,
+						tracing, alerting, SLOs and every dollar of the cloud bill.
 					</p>
 					<p>
-						That pulled me down the stack. I now contribute to vLLM, llm-d and NVIDIA Dynamo on request routing, scheduling and
-						inference correctness. I like hard problems that need both research rigour and solid engineering, and I like
-						fixing them at the root.
+						That pulled me down the stack. I now contribute to vLLM, llm-d and NVIDIA Dynamo on inference.
+						I like hard problems that need both research rigour and solid engineering, and I like fixing them at the root and
+						building features that make an impact.
 					</p>
 				</div>
 				<ul class="principles">
