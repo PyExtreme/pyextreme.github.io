@@ -1,0 +1,122 @@
+---
+title: "Prefill pipeline parallelism for unified-memory PD disaggregation in SGLang"
+description: "Added support in SGLang for running a pipeline-parallel prefill server against a single-stage decode server under unified memory, by placing each stage's KV and state rows inside the decode's entries over Mooncake."
+lede: "SGLang refused pipeline parallelism whenever prefill/decode disaggregation ran on its unified memory pool, because the transfer path could only send whole entries and a pipeline stage holds only part of each one. The layout turned out to be token-major, so each stage's layers form one contiguous span per token in the decode's entry. The hard parts were getting the layer mapping from the right side of the wire, refusing every layout the span math can't place, and proving byte placement on a laptop with no GPU."
+project: "SGLang"
+repository: "sgl-project/sglang"
+repositoryUrl: "https://github.com/sgl-project/sglang"
+issueNumber: "#49944"
+contributionType: "Feature"
+technicalArea: "LLM inference serving / PD disaggregation and KV transfer"
+status: "PR Open"
+prMerged: false
+date: "2026-12-07"
+complexity: "Hard"
+impact: 8
+issueUrl: "https://github.com/sgl-project/sglang/issues/49944"
+prUrl: "https://github.com/sgl-project/sglang/pull/56001"
+stack:
+  - "Python"
+  - "SGLang"
+  - "Mooncake"
+  - "KV cache"
+  - "Pipeline parallelism"
+highlight: "Enabled pipeline-parallel prefill for SGLang's unified-memory PD disaggregation"
+shortSummary: "SGLang asserted pp_size == 1 for PD disaggregation under unified memory. I worked out that unified entries are token-major, so a prefill stage's layers are one contiguous span per token inside the decode's entry. The decode now publishes the model layer ids each entry holds in a new registration frame, and each Mooncake prefill stage computes byte spans at registration, refuses layouts it can't place, and sends one range per token per span. 101 CPU tests pass across the touched files, with mutation checks on the span math and registration path; the 4-GPU end-to-end test is written but not yet run."
+concepts:
+  - "Reading the real memory layout before designing"
+  - "Putting metadata on the side that owns it"
+  - "Refuse early instead of corrupting late"
+  - "Byte-level tests for GPU transfer code"
+  - "Mutation checks to find tests that prove nothing"
+---
+
+## Context: unified memory and PD disaggregation
+
+[SGLang](https://github.com/sgl-project/sglang) is an LLM serving engine. In **PD disaggregation**, a prefill server computes a prompt's KV cache and transfers it over RDMA or TCP (Mooncake or NIXL) to a separate decode server that generates tokens. **Unified memory** is SGLang's newer KV pool: one allocator for attention KV, sliding-window KV and Mamba state, so hybrid models share a single budget. **Pipeline parallelism (PP)** splits a model's layers across GPUs in stages.
+
+[Issue #49944](https://github.com/sgl-project/sglang/issues/49944) is the maintainers' unified-memory roadmap. One unclaimed item was "Support PD disaggregation with pipeline parallelism". I claimed it in the issue and built the prefill side.
+
+## Symptom: PP was refused outright
+
+Starting a unified-memory PD server with `--pp-size 2` failed at argument validation in `handle_unified_memory_pool` (`arg_groups/kv_cache_hook.py`):
+
+```
+--enable-unified-memory with PD disaggregation does not support pipeline
+parallelism (whole-envelope transfer has no per-layer entries to subset).
+```
+
+So a large model that needs PP to fit its prefill could not use unified memory with disaggregation at all.
+
+## Root cause: whole-entry transfer meets partial entries
+
+The unified Mooncake path registers one flat region per sub-pool and sends whole entries, and it checks that prefill and decode publish equal item lengths. Under PP, each prefill stage allocates entries for only its own layers, so its entries are shorter than the decode's and there is nothing to send as a whole.
+
+My first reading of the code assumed the pool was layer-major. A design review corrected that: entries are **token-major** (`mem_cache/layout/token_major.py`). A token's entry holds every layer's row back to back, so a stage's layers `[k0, k0+n)` are one contiguous byte span inside each token's entry on the decode side. Mamba state slots are part-major instead (conv parts, then temporal state), which gives one span per part.
+
+![A decode entry holds layers 0 to 23 for each token. Before: prefill stage 1 holds layers 12 to 23 in a shorter entry, so the whole-entry transfer is refused. After: stage 1 writes its rows into the byte span of layers 12 to 23 inside each decode entry, and stage 0 writes layers 0 to 11.](/images/sglang-49944/stage-spans.svg)
+
+## Constraints
+
+- **Layer mapping can't be guessed by position.** SGLang already refuses positional pairing of layers under PP (`disaggregation/utils.py`), and a prefill-side all-gather of layer IDs could hang across a prefill/decode role switch.
+- **Not every entry is splittable.** Fused speculative-draft rows, per-slot state parts, composite sub-pools and parts with their own layer set (Qwen4-Exp's short conv) have no per-layer offset to compute. Writing them with span math would silently land bytes at the wrong offset.
+- **Wire compatibility.** Older decode peers don't send any new field and must keep working, or be refused cleanly.
+- **More transfer ranges.** Spans are per token, not per page, so a 32k-token prompt sends about 32k ranges per stage per rank instead of a few hundred.
+- **No GPU locally.** The design had to be provable byte for byte on CPU.
+
+## Design
+
+**Chosen: decode publishes layer IDs, prefill computes spans.** The decode publishes the model layer IDs each transfer entry holds in a new trailing registration frame. Each prefill stage, at registration, checks its layers are one run of the decode's, derives the byte spans and the decode's entry stride, and rejects a decode it can't place into `state_layout_rejections` before any byte moves. Decode needs no transfer changes: it already waits for one response per PP rank, and stages write disjoint bytes.
+
+Rejected:
+- **Prefill-side all-gather of layer IDs.** Breaks the no-positional-pairing rule and can hang on role switch.
+- **A general per-layer layout descriptor.** Rebuilding an older stalled PR (#41953) would be 600+ lines and a wire redesign, and that PR predates the token-major rewrite.
+- **Matched PP only (decode pp = prefill pp).** About 30 lines, but misses the common setup of PP prefill with a single-stage decode and needs five GPUs to test.
+- **Pack on prefill, scatter on decode.** The destination is still strided, and scattering needs the staging buffer, which unified memory doesn't support.
+
+## The fix
+
+A new pure helper, `mem_cache/kv/layout/stage_spans.py`, turns a sub-pool spec and the two layer lists into spans of (stage offset, decode offset, bytes):
+
+```python
+first = _first_peer_layer(stage_layer_ids, peer_layer_ids)
+if spec.draft_region is not None:
+    raise ValueError("... carries fused draft rows, which no stage layer owns")
+peer = dataclasses.replace(spec, layer_num=len(peer_layer_ids))
+if isinstance(spec, (MHASubPoolSpec, MLASubPoolSpec)):
+    stride = spec.layer_entry_bytes() if isinstance(spec, MHASubPoolSpec) else spec.row_bytes()
+    spans = ((0, first * stride, spec.layer_num * stride),)
+elif isinstance(spec, MambaSubPoolSpec):
+    spans = _state_spans(spec, peer, first)
+```
+
+`StageEntrySpans.ranges` expands page pairs into one (src, dst, len) row per token per span with NumPy. Around it:
+
+- Decode publishes `KVArgs.entry_layers` in a new legacy REGISTER frame 24. Old peers send nothing, and PP prefill refuses them.
+- Mooncake prefill computes spans at registration (`_stage_spans_into`), and `send_kvcache` plus the Mamba and sliding-window branches of `maybe_send_extra` use them.
+- The startup gate now allows `--pp-size` > 1 only on a prefill server with Mooncake. Decode PP, NIXL and speculative decoding stay refused.
+- User docs and the design page list the new support and the models refused at registration.
+
+## Verification
+
+Everything below ran locally on a Mac, CPU only.
+
+| Test | What it proves |
+|---|---|
+| `test_stage_entry_spans.py` | Copies bytes with the spans between real CPU views (MHA, MXFP8 MHA, MLA, Mamba with padded rows, fragmented pages) and checks every decode layer lands in place |
+| `test_pp_hybrid_kv_transfer.py` | KV, window and Mamba sends through the real Mooncake transport over a recording engine, registration through `_publish_peer_registration`, refusals, and `entry_layers` on a real CPU unified pool |
+| Wire round trip, startup gate, receiver frame pins | New frame encodes and decodes; gate allows only prefill + Mooncake |
+
+The new wire and gate cases failed before their changes. 101 tests pass across the touched files, and the wider `unit/disaggregation` and `unit/mem_cache/kv` suites show the same pre-existing failures as upstream main on my machine.
+
+Three rounds of independent code review each found a test that could pass with broken code. Dropping the layer offset failed 3 span tests and shortening a Mamba span failed 1, but registration was not covered at all: two mutations in `_publish_peer_registration` passed every test. I routed the transfer tests through real registration, after which those mutations fail, and did the same for the refusal tests (a dropped stage-mismatch check now fails 4 subtests). Review also caught that Qwen4-Exp's short-conv part would land at the wrong offset with a matching padded size, so the span helper now refuses parts whose layer set differs from the entry's.
+
+Not run yet: the end-to-end test `test_disaggregation_unified_memory_pp.py` (4 GPUs, Qwen3.5-0.8B, prefill pp2 + decode 1 against a non-PD reference, logprob parity). The PR is a draft until it runs on GPU. Transfer time with per-token ranges is unmeasured, and the new frame extends a REGISTER format that another open PR is moving to v1; the PR asks maintainers which should carry the field.
+
+## Core concepts this exercised
+
+- **Reading the real memory layout before designing.** The fix only works because entries are token-major. My first assumption was wrong, and checking the layout code changed the whole design from page copies to per-token spans.
+- **Putting metadata on the side that owns it.** The decode knows which layers its entries hold, so it publishes them. Inferring them on the prefill side would have relied on positional pairing the codebase deliberately forbids.
+- **Refuse early instead of corrupting late.** Layouts the span math can't express are rejected at registration, before any byte is written, instead of being copied to the wrong offset.
+- **Byte-level tests for GPU transfer code.** Moving bytes between CPU views with the exact ranges the transport would send proved placement without a GPU, and kept the GPU test for what only hardware can show.
+- **Mutation checks to find tests that prove nothing.** Breaking the code on purpose showed which tests bypassed the real path, and each gap was closed by routing tests through it.

@@ -1,0 +1,121 @@
+---
+title: "Keeping a reattached wait from cancelling a live request in llm-d-router"
+description: "Fixed llm-d-router's async broker cancelling a shared request when any reattached wait-mode client disconnected, which returned 499 to the client that submitted it and was still waiting."
+lede: "llm-d's async broker lets a client retry a request by ID and reattach to the copy already in the queue. When a reattached client hung up, the broker cancelled the request by ID, and the client that submitted it, still connected, got a 499. The code change is a few lines; the work was finding a rule for who owns a request that stays correct across coordinator replicas without adding Redis state."
+project: "llm-d"
+repository: "llm-d/llm-d-router"
+repositoryUrl: "https://github.com/llm-d/llm-d-router"
+issueNumber: "#5020"
+contributionType: "Concurrency correctness"
+technicalArea: "LLM request routing / async request broker"
+status: "PR Open"
+prMerged: false
+date: "2026-12-07"
+complexity: "Medium"
+impact: 11
+issueUrl: "https://github.com/llm-d/llm-d-router/issues/5020"
+prUrl: "https://github.com/llm-d/llm-d-router/pull/5040"
+stack:
+  - "Go"
+  - "Redis"
+  - "Kubernetes"
+highlight: "Stopped a retrying client from cancelling a request another client was still waiting on"
+shortSummary: "In llm-d-router's async broker, a wait-mode retry that reattached to a live request called the same cancel-on-disconnect path as the submitter. The cancel is keyed by request ID only, so one client leaving cancelled the request for every waiter. I made a wait cancel on disconnect only if its client submitted the request or its retry revived a cancelled copy, read from the revive script's return value. A table test written first failed on upstream main, and two mutation checks confirm each row guards one direction."
+concepts:
+  - "Ownership rules for shared work"
+  - "Distributed state versus in-process counts"
+  - "Reading return values you already pay for"
+  - "Testing both sides of a boolean"
+  - "Shipping the clear fix, asking about the open one"
+---
+
+## Context: an async broker in front of the inference pool
+
+The [llm-d router](https://github.com/llm-d/llm-d-router) is a Kubernetes inference gateway. Its coordinator has an async broker step: a client can submit a request in **enqueue** mode (get a 202 and poll later) or **wait** mode (hold the connection until the result arrives). Requests are queued in Redis and run by llm-d-async workers. A client that retries with the same tenant and request ID does not submit new work; `reattachRetry` attaches it to the live request so both waiters read the same result. Waiters can sit on different coordinator replicas.
+
+[Issue #5020](https://github.com/llm-d/llm-d-router/issues/5020) reported that this sharing breaks when one waiter leaves.
+
+## Symptom: a connected client gets 499
+
+Client A submits a request in wait mode. Client B (often A's own retry from a load balancer or SDK) reattaches by the same ID. B's connection drops. A is still connected and waiting, but receives HTTP 499 and no result.
+
+I reproduced it with the reporter's test against upstream main: the `reattached_waiter_leaves` case failed with the cancel marker set to A's active token. I added the reverse case, `original_waiter_leaves`, and it failed too: A leaving while B waits gives B a 499. Any waiter leaving cancelled the request for all of them.
+
+![Two clients share one queued request. Before: the reattached client B disconnects, the broker cancels the request by ID, and the submitter A gets 499. After: B attached without reviving anything, so its disconnect does not cancel, and A gets 200.](/images/llm-d-router-5020/reattach-cancel.svg)
+
+## Root cause: cancel by ID, from every waiter
+
+In `pkg/coordinator/steps/asyncbroker/broker.go`, `waitForResult` calls `cancelAbandoned` whenever the client context ends. `cancelAbandoned` asks the producer to cancel by envelope ID, which copies the request's active token into a `request-cancel` key in Redis. That key has no idea how many clients are waiting on the ID. `reattachRetry` sends a retry through the same `waitForResult`, so a retry has exactly the submitter's cancel-on-disconnect behavior.
+
+## Constraints
+
+- **Waiters span replicas.** An in-process waiter count only sees one coordinator, so it can't decide when the last waiter left.
+- **The retry flow must still clean up.** `reattachRetry` can revive a cancelled but still-queued request. If A gave up, and B revives the request and then also gives up, the request must still be cancelled or it runs with nobody listening.
+- **Precedent.** A maintainer review on an earlier PR (#3363) asked that a retry never cancel the live request, and #4085 fixed the delivery-side version of the same problem. The fix should follow that intent.
+- **No new hot-path cost.** Every wait goes through this code.
+
+## Design
+
+The reporter listed options and left the rule to maintainers, so I compared them on a table of seven leave orders (B leaves, A leaves, sole waiter leaves, B then A, A then a reviving B, and mixes of enqueue and wait clients).
+
+**Chosen: only the owner cancels.** A wait cancels on disconnect if its client submitted the request, or if its retry actually revived a cancelled copy. The revive Lua script already returns 1 when it removed a cancel marker, so the retry knows whether it revived for free. A retry that attached to a live request never cancels it.
+
+Rejected:
+- **Reattached waiters never cancel.** About six lines, but a design review found it breaks the main retry flow: A leaves, B revives, B leaves, and nothing cancels.
+- **A per-ID "someone attached" marker in Redis.** The marker is never cleared, so "B leaves, then A leaves" never cancels, and it leaks into the next request that reuses the ID. There is no correct TTL for it.
+- **A Redis set of waiters, last leaver cancels.** The right semantics in both directions, but it adds round trips and Lua on every wait, needs crash expiry, and 202 holders still aren't members. I offered it in the issue as a follow-up if maintainers want it.
+- **Document the current behavior.** Leaves 499s on connected clients and contradicts the earlier reviews.
+
+## The fix
+
+`reattachRetry` reads the revive script's result, and `waitForResult` takes a flag:
+
+```go
+case asyncStatePending:
+	eid := envelopeID(tenant, id)
+	n, err := unCancelScript.Run(ctx, s.rdb,
+		[]string{api.RequestCancellationKey(eid), api.RequestActiveTokenKey(eid)}).Int()
+	if err != nil {
+		logger.Error(err, "failed to revive cancelled request on retry", "id", id)
+	}
+	revived = n == 1
+}
+...
+return s.waitForResult(ctx, reqCtx, tenant, timeout, revived)
+```
+
+```go
+if ctx.Err() != nil {
+	if cancelOnDisconnect {
+		s.cancelAbandoned(ctx, tenant, id)
+	}
+	return fmt.Errorf("%s: wait: %w", StepName, ctx.Err())
+}
+```
+
+The submitter path passes `true`. As a side effect, a client holding a 202 that re-POSTs in wait mode and then disconnects no longer cancels its own enqueued job; DELETE still does. I also updated the broker doc to say who cancels on disconnect.
+
+Two limits are written into the PR: the reverse direction (submitter leaves while a reattached waiter stays) still returns 499, as on main, because fixing it needs waiter state in Redis; and if the revive reply is lost and go-redis retries the script, the retry reads 0 and won't cancel on disconnect.
+
+## Verification
+
+I wrote `TestAsyncBrokerReattachedWaitDisconnect` first, using the package's existing helpers, and confirmed it failed on main:
+
+| Case | Upstream main | With fix |
+|---|---|---|
+| Retry attached to a live request, then disconnects | cancel marker set (fails) | no cancel |
+| Retry revived a cancelled request, then disconnects | cancels | cancels |
+
+The test also checks no cancel marker exists while the retry is parked, before the disconnect. Mutation checks: forcing the reattach path to pass `true` fails the first row, and forcing `false` fails the second, so each row guards one side of the rule.
+
+Ran locally: `go test -race ./pkg/coordinator/steps/asyncbroker`, `make format`, the tag, boilerplate, telemetry and review-playbook checks, and golangci-lint (default and security configs), typos and govulncheck scoped to the package. Full-repo `make lint` and `make vulncheck` ran out of memory in my 4 GB build VM, so those are left to CI. The tests check the cancel marker in miniredis, not against a real llm-d-async worker.
+
+Separate finding, out of scope: the reporter's real-worker runs show a cancel aborting a request that was already executing, while the docs say cancellation is pre-dispatch.
+
+## Core concepts this exercised
+
+- **Ownership rules for shared work.** When several clients share one unit of work, "whoever leaves cancels" is wrong. Deciding who owns the request (submitter or reviver) gave a rule that is simple to state and to test.
+- **Distributed state versus in-process counts.** Waiters live on different replicas, which ruled out the easy local counter and made the cost of real shared state (round trips, expiry, Lua) part of the tradeoff.
+- **Reading return values you already pay for.** The revive script already reported whether it removed a cancel marker. Using that result avoided any new Redis call.
+- **Testing both sides of a boolean.** A fix that adds a flag can regress either way. A two-row table plus a mutation for each value proved both directions are pinned.
+- **Shipping the clear fix, asking about the open one.** The reverse direction needs a design decision, so I fixed the reported case, stated the remaining gap in the PR and asked maintainers about it in the issue.

@@ -17,6 +17,7 @@ const statusPoints: Record<Contribution['data']['status'], number> = {
 const repositoryPoints: Record<string, number> = {
 	'vllm-project/vllm': 25,
 	'ai-dynamo/dynamo': 24,
+	'sgl-project/sglang': 24,
 	'ai-dynamo/nixl': 22,
 	'BerriAI/litellm': 22,
 	'llm-d/llm-d-router': 20,

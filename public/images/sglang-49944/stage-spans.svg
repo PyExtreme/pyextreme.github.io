@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 340" width="760" height="340" role="img" aria-labelledby="t d" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title id="t">Prefill pipeline stages writing into a decode entry, before and after</title>
+<desc id="d">A decode entry for one token holds layers 0 to 23. Before: prefill stage 1 holds only layers 12 to 23 in a shorter entry, its size does not match the decode entry, and the whole-entry transfer is refused. After: stage 0 writes layers 0 to 11 into the first half of the decode entry and stage 1 writes layers 12 to 23 at byte offset 12 times the layer size, one span per token.</desc>
+<style>.bg{fill:#fcfcfb}.ink{fill:#0b0b0b}.ink2{fill:#52514e}.box{fill:#f3f2ef;stroke:#d6d5d0}.bad{fill:#fbe9e5;stroke:#d0452b}.good{fill:#e6effa;stroke:#2a78d6}.badt{fill:#b3361f}.goodt{fill:#1f5fae}.mono{font-family:ui-monospace, SFMono-Regular, Menlo, monospace}.line{stroke:#9b9a95;fill:none}.arrow{fill:#9b9a95}@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.ink{fill:#ffffff}.ink2{fill:#c3c2b7}.box{fill:#24241f;stroke:#3d3d38}.bad{fill:#3a201b;stroke:#ef6a4f}.good{fill:#1b2a3d;stroke:#3987e5}.badt{fill:#ef8a73}.goodt{fill:#79acef}.line{stroke:#6f6e69}.arrow{fill:#6f6e69}}</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 0 L8 4 L0 8 z"/></marker></defs>
+<rect class="bg" x="0" y="0" width="760" height="340" rx="8"/>
+<text class="ink" x="40" y="34" font-size="17" font-weight="600">Each prefill stage writes its layers into the decode entry</text>
+<text class="ink2" x="40" y="54" font-size="12.5">One token's entry, 24 layers, prefill pp2 to decode pp1 over Mooncake</text>
+
+<text class="ink" x="40" y="104" font-size="14" font-weight="600">Before</text>
+<rect class="bad" x="150" y="82" width="200" height="44" rx="6" stroke-width="1.5"/>
+<text class="badt mono" x="250" y="101" font-size="11" text-anchor="middle">stage 1 entry</text>
+<text class="badt mono" x="250" y="117" font-size="11" text-anchor="middle">layers 12-23</text>
+<line class="line" x1="350" x2="396" y1="104" y2="104" marker-end="url(#a)"/>
+<rect class="box" x="398" y="82" width="320" height="44" rx="6"/>
+<text class="ink mono" x="558" y="101" font-size="11" text-anchor="middle">decode entry</text>
+<text class="ink2 mono" x="558" y="117" font-size="11" text-anchor="middle">layers 0-23</text>
+<text class="badt" x="150" y="148" font-size="12">item lengths differ: whole-entry send refused at startup</text>
+
+<line class="line" x1="40" x2="720" y1="172" y2="172" stroke-width="1"/>
+
+<text class="ink" x="40" y="222" font-size="14" font-weight="600">After</text>
+<rect class="good" x="150" y="190" width="160" height="40" rx="6" stroke-width="1.5"/>
+<text class="goodt mono" x="230" y="214" font-size="11" text-anchor="middle">stage 0: 0-11</text>
+<rect class="good" x="150" y="248" width="160" height="40" rx="6" stroke-width="1.5"/>
+<text class="goodt mono" x="230" y="272" font-size="11" text-anchor="middle">stage 1: 12-23</text>
+<rect class="box" x="398" y="218" width="320" height="44" rx="6"/>
+<rect class="good" x="398" y="218" width="160" height="44" rx="6" stroke-width="1.5"/>
+<rect class="good" x="558" y="218" width="160" height="44" rx="6" stroke-width="1.5"/>
+<text class="goodt mono" x="478" y="244" font-size="11" text-anchor="middle">layers 0-11</text>
+<text class="goodt mono" x="638" y="244" font-size="11" text-anchor="middle">layers 12-23</text>
+<path class="line" d="M310 210 C 360 210, 420 205, 470 216" marker-end="url(#a)"/>
+<path class="line" d="M310 268 C 420 268, 560 280, 630 264" marker-end="url(#a)"/>
+<text class="ink2 mono" x="398" y="304" font-size="11">dst = token * decode_entry + 12 * layer_bytes</text>
+<text class="ink2" x="40" y="326" font-size="11.5">Decode publishes its layer ids at registration; a layout the spans cannot place is refused before any write.</text>
+</svg>
