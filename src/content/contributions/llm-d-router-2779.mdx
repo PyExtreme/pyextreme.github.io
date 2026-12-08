@@ -1,7 +1,7 @@
 ---
 title: "Closing the untyped write path in llm-d-router's endpoint attribute API"
-description: "Reproduced how llm-d-router's typed Slot[T] check on endpoint attributes can be bypassed through the exported AttributeMap.Put, and designed a seal that compiles after the maintainer-suggested one broke about 15 read sites. The first of two PRs, moving every direct writer to Slot[T], is open and has a maintainer review."
-lede: "llm-d-router stores per-endpoint metrics in an attribute map and offers a typed Slot[T] so writers can't store the wrong type under a key. The map's own Put is exported, so any caller can skip the check, and a scheduler then reads a metric as missing. Before changing an interface that dozens of plugins use, I reproduced the bypass and tried the suggested seal, which turned out to break the read side in a way the plan didn't cover, so I found a seal that compiles and proposed it before coding it."
+description: "Removed Put from llm-d-router's AttributeMap interface so endpoint attributes can only be written through typed slots, in two PRs: a merged migration of every direct writer to Slot[T], and a seal that compiles where the maintainer-suggested one broke about 15 read sites."
+lede: "llm-d-router stores per-endpoint metrics in an attribute map and offers a typed Slot[T] so writers can't store the wrong type under a key. The map's own Put is exported, so any caller can skip the check, and a scheduler then reads a metric as missing. Before changing an interface that dozens of plugins use, I reproduced the bypass and tried the suggested seal, which turned out to break the read side in a way the plan didn't cover, so I found a seal that compiles, proposed it on the issue, and shipped it as a second PR after the caller migration merged."
 project: "llm-d"
 repository: "llm-d/llm-d-router"
 repositoryUrl: "https://github.com/llm-d/llm-d-router"
@@ -12,15 +12,15 @@ status: "PR Open"
 prMerged: false
 date: "2026-12-08"
 complexity: "Medium"
-impact: 6
+impact: 7
 issueUrl: "https://github.com/llm-d/llm-d-router/issues/2779"
-prUrl: "https://github.com/llm-d/llm-d-router/pull/5086"
+prUrl: "https://github.com/llm-d/llm-d-router/pull/5091"
 stack:
   - "Go"
   - "Go generics"
   - "Kubernetes"
-highlight: "Moved every llm-d-router endpoint attribute write behind a typed Slot[T]"
-shortSummary: "llm-d-router's Slot[T] gives typed writes to endpoint attributes, but AttributeMap exports Put(DataKey, Cloneable), so a wrong-typed write compiles and the reader sees the metric as missing. I reproduced it with an overlay test, counted 13 direct Put calls in 9 files, and tried the maintainer's suggested seal (an unexported putRaw on the interface). That makes scheduling.Endpoint stop satisfying AttributeMap and breaks about 15 read sites, so I proposed a different seal: drop Put from the interface without adding an unexported method, and let Slot dispatch to the concrete maps. PR1, which moves every producer and extractor write to Slot[T] with no API change, is open: a mutation that makes Slot write under the wrong key fails the existing tests in every touched package. PR2 waits on the maintainer's answer to the design."
+highlight: "Sealed llm-d-router's endpoint attribute API so every write goes through a typed slot"
+shortSummary: "llm-d-router's Slot[T] gives typed writes to endpoint attributes, but AttributeMap exported Put(DataKey, Cloneable), so a wrong-typed write compiled and the reader saw the metric as missing. The maintainer-suggested seal (an unexported putRaw on the interface) broke about 15 read sites, so I proposed dropping Put from the interface and letting one dispatcher route Slot, RawSlot and Endpoint.Put to the concrete maps. PR1 moved every producer write to Slot[T] and is merged; a wrong-key mutation fails the existing tests in every touched package. PR2 removes Put, with a test that failed on main in all 6 subtests, and is open as a draft pending the design ack."
 concepts:
   - "Try the plan before committing to it"
   - "Interface sealing in Go has a cost"
@@ -74,7 +74,7 @@ So sealing is not a mechanical rename. It needs a decision on how readers accept
 
 ## Design: two PRs, and a different seal
 
-**PR1: move every direct writer to `Slot[T]`.** No API change. It covers the 13 direct `GetAttributes().Put` calls and, after a design review pointed at the issue's checklist, the `Endpoint.Put` callers in the request-side producers, since those pin real types. After PR1 the only direct `Put` calls left are the map's own clone code and `ScopedEndpoint`, which PR2 handles.
+**PR1 (merged): move every direct writer to `Slot[T]`.** No API change. It covers the 13 direct `GetAttributes().Put` calls and, after a design review pointed at the issue's checklist, the `Endpoint.Put` callers in the request-side producers, since those pin real types. After PR1 the only direct `Put` calls left are the map's own clone code and `ScopedEndpoint`, which PR2 handles.
 
 The plan was a slot field per producer wherever the key is fixed. While building it I found that the tests for several producers (the precise prefix cache alone has about 12) build them as struct literals with only the key set, so a new slot field would be nil there and panic. I built the slot per call from the existing key field instead. The multicluster extractor does keep its slots as fields, which the maintainer asked for in review.
 
@@ -82,23 +82,33 @@ Two honest limits. For the six `DynamicAttribute` writers, the slot pins the wra
 
 The stale comment in `multicluster.go` goes too. Git history shows it was wrong from the start: the map was keyed by `DataKey` before that comment was written. Writing under a different key fails five existing `TestMultiCluster*` tests, so they already cover the claim.
 
-**PR2: seal `Put`.** I compared three designs:
+**PR2 (draft): seal `Put`.** I compared three designs:
 
 - **Chosen: drop `Put` from the interface, add no unexported method.** The concrete maps get an unexported `putRaw`. `Slot.Put` calls the public `Put` when the target has one, so `ScopedEndpoint` still enforces its scope check, and `putRaw` otherwise. A `RawSlot` covers `endpoint.Put` and `ScopedEndpoint.Clone`. In an overlay experiment only the 13 PR1 sites broke outside tests. The tradeoff: code outside the package could still implement `AttributeMap`, but the real maps can only be written through `Slot`, `RawSlot` or `Endpoint.Put`.
 - **Rejected: `putRaw` on the interface plus a read-only `AttributeReader`.** A true seal, but it retypes `ReadAttribute` and about 15 helpers across around ten plugin packages, plus out-of-tree plugins.
 - **Rejected: the original sketch with `Endpoint` embedding `AttributeMap`.** `ScopedEndpoint` would inherit a `putRaw` that skips its scope check.
 
-The chosen design reverses part of the maintainer's note and of my own claim comment, so I posted the compile result and the alternative on the issue before writing PR2. Tests for PR2 come first: the concrete maps must no longer satisfy an interface with `Put`, a slot write through `ScopedEndpoint` to an undeclared key must record a violation, and `Endpoint.Put` must still write the overlay, not the base map.
+The chosen design reverses part of the maintainer's note and of my own claim comment, so I posted the compile result and the alternative on the issue before writing PR2.
+
+In PR2, `Slot.Put`, `PutAny` and a new `RawSlot` all go through one small dispatcher: call the store's public `Put` if it has one (so `ScopedEndpoint` keeps checking scope), else the unexported `putRaw`, else log and return false. Untyped writes still exist, but now have to be spelled `RawSlot`, and only `endpoint.Put`, `ScopedEndpoint.Clone` and three test stubs that forward any value use it. About 55 test call sites moved from `attrs.Put` to typed slots. The session ID producer from the issue checklist stays untouched, because it writes to the request store, which is not an `AttributeMap`. For out-of-tree plugins this is a breaking change, so the release note says how to migrate.
 
 ## Verification
 
 PR1 is a refactor with no behavior change, so there is no failing-first test. To show the existing tests actually guard the migrated writes, I used an overlay to make `Slot.Put` write under a wrong key: every touched package failed its existing tests, including the collector, the cross-replica publisher, the attribute, label and metrics extractors (72 failures there, including the five `TestMultiCluster*` tests) and all seven request-side producers.
 
-Ran locally: `go test -race` on every touched package, `go vet ./...`, and the `make presubmit` steps for module, format, security lint, tags, boilerplate, telemetry and review playbook. Full lint ran out of memory in my 4 GB build VM, so I reran golangci-lint with `--concurrency=1` on the changed code (0 issues) plus typos. govulncheck also ran out of memory and is left to CI; PR1 changes no dependencies.
+PR2 started with `TestAttributeMapsHaveNoPublicPut`, which failed in all 6 subtests on main. Other new tests:
+
+| Test | What it pins |
+|---|---|
+| `TestAttributeMapsHaveNoPublicPut` | the concrete maps no longer expose `Put` (failed on main) |
+| `TestScope_SlotPutOutsideProducesIsRejected` | a slot write through `ScopedEndpoint` to an undeclared key is rejected; fails if the dispatcher skips the public `Put` |
+| `TestSlotPut_UnwritableMapDrops`, `TestRawSlotPut` | Slot and RawSlot return false for a map they can't write |
+
+Ran locally for both PRs: `go test -race` on every touched package and `go vet ./...`. For PR1 I also ran the `make presubmit` steps for module, format, security lint, tags, boilerplate, telemetry and review playbook; full lint ran out of memory in my 4 GB build VM, so I reran golangci-lint with `--concurrency=1` on the changed code (0 issues) plus typos. govulncheck for PR1 and lint for PR2 are left to CI.
 
 ## Status
 
-[PR1 (#5086)](https://github.com/llm-d/llm-d-router/pull/5086) is open, 13 files, +40/-32. The maintainer reviewed it, called the migration clean, agreed the multicluster tests settle the key question, and left one nit (keep the package-level slots on the extractor), which is fixed. PR2 waits for the maintainer's answer on the seal design. Separate finding, for its own issue: several producers declare value types in `Produces()` but store pointer types.
+[PR1 (#5086)](https://github.com/llm-d/llm-d-router/pull/5086) is merged. The maintainer called the migration clean, agreed the multicluster tests settle the key question, and approved it after I fixed their one nit (keep the package-level slots on the extractor). [PR2 (#5091)](https://github.com/llm-d/llm-d-router/pull/5091) is open as a draft and fixes the issue; it stays a draft until maintainers are fine with the seal design, and it will be rebased now that PR1 is in main. Separate finding, for its own issue: several producers declare value types in `Produces()` but store pointer types.
 
 ## Core concepts this exercised
 
