@@ -1,14 +1,14 @@
 ---
 title: "Closing the untyped write path in llm-d-router's endpoint attribute API"
-description: "Reproduced how llm-d-router's typed Slot[T] check on endpoint attributes can be bypassed through the exported AttributeMap.Put, and found that the maintainer-suggested seal would break about 15 read sites."
-lede: "llm-d-router stores per-endpoint metrics in an attribute map and offers a typed Slot[T] so writers can't store the wrong type under a key. The map's own Put is exported, so any caller can skip the check, and a scheduler then reads a metric as missing. Before changing an interface that dozens of plugins use, I reproduced the bypass and tried the suggested seal, which turned out to break the read side in a way the plan didn't cover."
+description: "Reproduced how llm-d-router's typed Slot[T] check on endpoint attributes can be bypassed through the exported AttributeMap.Put, and designed a seal that compiles after the maintainer-suggested one broke about 15 read sites. The first of two PRs, moving every direct writer to Slot[T], is in progress."
+lede: "llm-d-router stores per-endpoint metrics in an attribute map and offers a typed Slot[T] so writers can't store the wrong type under a key. The map's own Put is exported, so any caller can skip the check, and a scheduler then reads a metric as missing. Before changing an interface that dozens of plugins use, I reproduced the bypass and tried the suggested seal, which turned out to break the read side in a way the plan didn't cover, so I found a seal that compiles and proposed it before coding it."
 project: "llm-d"
 repository: "llm-d/llm-d-router"
 repositoryUrl: "https://github.com/llm-d/llm-d-router"
 issueNumber: "#2779"
 contributionType: "API hardening"
 technicalArea: "LLM request routing / endpoint data layer"
-status: "Reproduced"
+status: "Implementation"
 prMerged: false
 date: "2026-12-08"
 complexity: "Medium"
@@ -18,13 +18,14 @@ stack:
   - "Go"
   - "Go generics"
   - "Kubernetes"
-highlight: "Reproduced a type-safety bypass in llm-d-router's endpoint attribute API and mapped the cost of sealing it"
-shortSummary: "llm-d-router's Slot[T] gives typed writes to endpoint attributes, but AttributeMap exports Put(DataKey, Cloneable), so a wrong-typed write compiles and the reader sees the metric as missing. I reproduced it with an overlay test, counted 13 direct Put calls in 9 files, and tried the maintainer's suggested seal (an unexported putRaw on the interface). That makes scheduling.Endpoint stop satisfying AttributeMap and breaks about 15 read sites, so I split the work: migrate callers to Slot[T] first, then pick a seal design with maintainers."
+highlight: "Designing the seal that forces llm-d-router's endpoint attribute writes through typed slots"
+shortSummary: "llm-d-router's Slot[T] gives typed writes to endpoint attributes, but AttributeMap exports Put(DataKey, Cloneable), so a wrong-typed write compiles and the reader sees the metric as missing. I reproduced it with an overlay test, counted 13 direct Put calls in 9 files, and tried the maintainer's suggested seal (an unexported putRaw on the interface). That makes scheduling.Endpoint stop satisfying AttributeMap and breaks about 15 read sites, so I proposed a different seal: drop Put from the interface without adding an unexported method, and let Slot dispatch to the concrete maps. PR1, moving the 13 direct writers and 5 Endpoint.Put callers to Slot[T] with no API change, is being built; PR2 waits on the maintainer's answer to the design."
 concepts:
   - "Try the plan before committing to it"
   - "Interface sealing in Go has a cost"
   - "Splitting a change into a safe first PR"
   - "Reproducing without touching the repo"
+  - "Raising a design change before coding it"
 ---
 
 ## Context: typed slots over an untyped map
@@ -70,20 +71,30 @@ A maintainer had sketched the fix in the issue: move `Put` to an unexported `put
 
 So sealing is not a mechanical rename. It needs a decision on how readers accept endpoints, for example a separate read-only interface.
 
-## Design: two steps
+## Design: two PRs, and a different seal
 
-I split the work into two PRs, as I said in my claim comment:
+**PR1: move every direct writer to `Slot[T]`.** No API change. Where the key is fixed at construction, the writer gets a slot field, following the pattern the inflight-load producer already uses: the poll status collector gets a `Slot[*PollStatus]`, and the inflight-load, latency-observer and approximate-prefix producers get `Slot[*DynamicAttribute]`. Where the key comes from config or a loop (attribute and label extractors, the metrics extractor, the cross-replica publisher), the write uses an inline `NewSlot`. A design review asked me to also move the five `Endpoint.Put` callers that the issue's checklist names, since those pin real types.
 
-1. **Migrate the direct callers to `Slot[T]`.** No API change, and useful on its own because it moves every known write behind a type check. First I need to confirm whether `Slot[*DynamicAttribute]` covers the six dynamic writers or whether they need the untyped `RawSlot` the issue proposes. I'll also add a test for a comment in `multicluster.go` that claims a slot would write under a different key; reading the code, both paths now use the same `DataKey`, so the comment looks stale.
-2. **Seal `Put`.** Only after a design for the read-side gap is agreed with maintainers.
+Two honest limits. For the six `DynamicAttribute` writers, the slot pins the wrapper type, not the value inside it, so I don't claim type safety there. And a slot write costs one more allocation than a direct `Put` (4 vs 3 for a field, 5 inline) because `Slot.Put` boxes value types through reflection.
+
+The stale comment in `multicluster.go` goes too. Git history shows it was wrong from the start: the map was keyed by `DataKey` before that comment was written. Writing under a different key fails five existing `TestMultiCluster*` tests, so they already cover the claim and no new test is needed. PR1 changes no behavior, so there is no failing-first test.
+
+**PR2: seal `Put`.** I compared three designs:
+
+- **Chosen: drop `Put` from the interface, add no unexported method.** The concrete maps get an unexported `putRaw`. `Slot.Put` calls the public `Put` when the target has one, so `ScopedEndpoint` still enforces its scope check, and `putRaw` otherwise. A `RawSlot` covers `endpoint.Put` and `ScopedEndpoint.Clone`. In an overlay experiment only the 13 PR1 sites broke outside tests. The tradeoff: code outside the package could still implement `AttributeMap`, but the real maps can only be written through `Slot`, `RawSlot` or `Endpoint.Put`.
+- **Rejected: `putRaw` on the interface plus a read-only `AttributeReader`.** A true seal, but it retypes `ReadAttribute` and about 15 helpers across around ten plugin packages, plus out-of-tree plugins.
+- **Rejected: the original sketch with `Endpoint` embedding `AttributeMap`.** `ScopedEndpoint` would inherit a `putRaw` that skips its scope check.
+
+The chosen design reverses part of the maintainer's note and of my own claim comment, so I posted the compile result and the alternative on the issue before writing PR2. Tests for PR2 come first: the concrete maps must no longer satisfy an interface with `Put`, a slot write through `ScopedEndpoint` to an undeclared key must record a violation, and `Endpoint.Put` must still write the overlay, not the base map.
 
 ## Status
 
-The issue is assigned to me. The bypass is reproduced on current main, the seal experiment's full compiler output is saved, and the design step for the caller migration is next. No PR yet.
+PR1 is being built on my branch. PR2 waits for the maintainer's answer on the design. Separate finding, for its own issue: several producers declare value types in `Produces()` but store pointer types.
 
 ## Core concepts this exercised
 
 - **Try the plan before committing to it.** Compiling the suggested seal before writing any code found a break in about 15 read sites that the written plan didn't cover.
 - **Interface sealing in Go has a cost.** An unexported method on an exported interface also changes which other types satisfy it, including types that embed it.
+- **Raising a design change before coding it.** My design departed from the maintainer's sketch, so I posted the evidence and the alternative on the issue first instead of surprising them in a PR.
 - **Splitting a change into a safe first PR.** Migrating callers delivers most of the safety with no API change, and leaves the contested part for a separate review.
 - **Reproducing without touching the repo.** `go test -overlay` let me run repro tests against upstream code with no edits to the working tree.
