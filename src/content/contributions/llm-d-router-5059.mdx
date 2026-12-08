@@ -1,0 +1,110 @@
+---
+title: "Keeping prefill and decode on the same model during a weighted rollout in llm-d-router"
+description: "Fixed llm-d-router's EPP drawing a new weighted InferenceModelRewrite target on every coordinator phase, so prefill and decode of one request could run on different models."
+lede: "A weighted InferenceModelRewrite splits traffic between models for canaries and A/B tests. The coordinator calls the EPP once per phase, and each call rolled the dice again, so half the pairs in a 50/50 split sent prefill to one model and decode to the other. The fix had to stay stateless across EPP replicas and keep today's random split for traffic that never passes through the coordinator."
+project: "llm-d"
+repository: "llm-d/llm-d-router"
+repositoryUrl: "https://github.com/llm-d/llm-d-router"
+issueNumber: "#5059"
+contributionType: "Bug fix"
+technicalArea: "LLM request routing / weighted model rewrite and P/D disaggregation"
+status: "PR Open"
+prMerged: false
+date: "2026-12-08"
+complexity: "Medium"
+impact: 11
+issueUrl: "https://github.com/llm-d/llm-d-router/issues/5059"
+prUrl: "https://github.com/llm-d/llm-d-router/pull/5065"
+stack:
+  - "Go"
+  - "Kubernetes"
+  - "envtest"
+  - "Rendezvous hashing"
+highlight: "Made a weighted model rollout pick one model per request across prefill and decode"
+shortSummary: "llm-d's EPP picked a weighted model rewrite target with rand.Intn on every call, and the coordinator calls it once per phase, so prefill and decode of one request could land on different models (20 of 40 pairs mixed at 50/50). I keyed the pick on the decision ID the coordinator already sends to every phase, using the project's existing rendezvous.Pick, with a random key when the header is absent. A test written first failed on main, the reporter's envtest went from 26 and 6 mixed pairs to 0, and a mutation check confirms the no-header path stays random."
+concepts:
+  - "Deterministic choices from a shared key"
+  - "Reusing the codebase's own primitives"
+  - "Stateless over cached state"
+  - "Stating the security edge plainly"
+  - "Guarding both paths of a fix"
+---
+
+## Context: one request, several EPP calls
+
+The [llm-d router](https://github.com/llm-d/llm-d-router) is a Kubernetes inference gateway. Its endpoint picker (EPP) chooses a model server for each request, and an `InferenceModelRewrite` resource can map a client model name to weighted targets, for example 90% `model-v1` and 10% `model-v2` during a canary rollout.
+
+With prefill/decode disaggregation, the coordinator runs one request as several phases (encode, prefill, decode) and calls the EPP once per phase with the client's model name. [Issue #5059](https://github.com/llm-d/llm-d-router/issues/5059) reported that each of those calls applied the rewrite independently.
+
+## Symptom: half the pairs split across models
+
+With a 50/50 rewrite, prefill and decode of the same request regularly got different target models. Decode continues from the KV cache that prefill built, so both phases are meant to run on the same model, and a rollout split should be per request, not per phase.
+
+I reproduced it two ways on upstream main:
+- A unit test calling `applyWeightedModelRewrite` twice per request with the same headers: `mixed=20 of 40`.
+- The reporter's envtest test, which runs on a Mac with `setup-envtest`: 26 of 40 pairs mixed at 50/50, 6 of 40 at 90/10, and 0 with a single target.
+
+![Before: the coordinator sends prefill and decode for one request to the EPP with the same decision ID, each call draws rand.Intn, and prefill gets model A while decode gets model B. After: both calls hash the decision ID and rendezvous.Pick returns model A for both phases.](/images/llm-d-router-5059/rewrite-per-request.svg)
+
+## Root cause: a fresh random draw per call
+
+In `pkg/epp/requestcontrol/director.go`, `applyWeightedModelRewrite` sets the target from `selectWeightedModel`, which walked the cumulative weights with `rand.Intn`. Nothing in that path looked at the request, so every EPP call drew independently.
+
+The coordinator already had the right handle: it generates one `x-llm-d-revision-decision-id` per request and forwards it unchanged on every phase. The disaggregated rollout screener uses that same ID to keep a rollout revision fixed across phases. The rewrite step just didn't use it.
+
+## Constraints
+
+- **Several EPP replicas.** Phases of one request can hit different replicas, so any in-memory cache of "what did this request get" would need cross-replica sync.
+- **Traffic without the coordinator must still split.** Direct clients don't send a decision ID. Their split has to stay random by weight.
+- **Weight semantics stay.** All weights unset means an even split, a mix of set and unset skips the unset ones, and duplicate target names add up.
+- **Weight changes during a rollout.** Moving from 90/10 to 80/20 should move only the traffic that has to move, not reshuffle everyone.
+
+## Design
+
+**Chosen: hash the decision ID into the project's rendezvous picker.** `rendezvous.Pick(shares, key)` already exists in the scheduling utilities. It is a stateless weighted pick: the same key and shares give the same target on any replica, independent of list order, and changing one share only moves keys to or from that target. The key is `xxhash(decision ID)` when the header is set and `rand.Uint64()` otherwise.
+
+Rejected:
+- **`hash % total` in the old cumulative loop.** About eight lines, but it depends on target order, and a design comparison showed 90/10 to 90/20 would move 24.5% of keys and adding a third target would move 54.6%.
+- **EPP returns the chosen target in a header and the coordinator forwards it.** Two components, a new header contract, both sides must upgrade together, and it can't cover parallel encode fan-out.
+- **A director cache keyed on decision ID.** State, a TTL and a cross-replica syncer for the same answer the hash gives for free.
+- **Fall back to `x-request-id`.** The EPP fills that header in when it's missing, so every direct request would become deterministic per ID, and clients that reuse a fixed ID would skew the split.
+- **Document it as unsupported.** Contradicts the adapter rollout and coordinator guides, and an earlier maintainer comment asked for P and D to land on the same version.
+
+## The fix
+
+```go
+key := rand.Uint64()
+if decisionID := reqCtx.Request.Headers[reqcommon.RevisionDecisionIDHeaderKey]; decisionID != "" {
+	key = xxhash.Sum64String(decisionID)
+}
+reqCtx.TargetModelName = d.selectWeightedModel(ctx, rewriteRule.Targets, key)
+```
+
+`selectWeightedModel` now builds `shares[name] += weight` in its existing loop (or one share per target when no weights are set) and returns `rendezvous.Pick(shares, key)`. The cumulative `rand.Intn` walk is gone. I updated the decision ID constant's comment and the rewrite section of `docs/architecture.md`.
+
+Two things are written into the PR. Without the coordinator, a client that sets the decision ID header can steer itself to a target among the rule's targets, though never to a model outside the rule; the coordinator strips a client-supplied ID, so this only applies to direct EPP traffic. And a target with an empty `modelRewrite` is no longer picked when another target exists, where before it ended in a 400.
+
+## Verification
+
+I wrote `TestDirector_ApplyWeightedModelRewrite_SameDecisionIDSameTarget` first and confirmed it failed on main. It uses two separate directors for prefill and decode, so it also guards the stateless claim:
+
+| Case | Upstream main | With fix |
+|---|---|---|
+| Same decision ID, two directors | different targets (fails) | same target |
+| Different decision IDs | both targets appear | both targets appear |
+| No header, ~100 calls | both targets appear | both targets appear |
+| Reporter envtest, 50/50 and 90/10 | 26 and 6 of 40 mixed | 0 and 0 |
+
+Mutation check: forcing `key := uint64(0)` fails the no-header assertion, so the test catches a fix that becomes deterministic everywhere. The existing split test now passes fixed keys and keeps its ratio checks.
+
+Ran locally: `go test -race` on the request control, request and rendezvous packages, `go vet`, the reporter's envtest (not committed), and `make presubmit`. Full-repo lint and vulncheck were OOM-killed in my 4 GB build VM, so I ran golangci-lint and typos on the changed packages (0 issues) and left the full runs to CI. No test drives the real coordinator to Envoy to EPP path, and the CI e2e split test sends no header; the PR says so.
+
+Separate finding, out of scope: the rewrite decision metric is recorded once per EPP call, so a P/D request is counted two or three times.
+
+## Core concepts this exercised
+
+- **Deterministic choices from a shared key.** When several independent calls must agree, hashing an ID they all carry is simpler and more robust than coordinating them.
+- **Reusing the codebase's own primitives.** The repo already had a rendezvous picker with the stability properties a rollout needs. Using it beat writing a new modulo walk.
+- **Stateless over cached state.** A cache keyed on the request would have needed TTLs and cross-replica sync. The hash gives every replica the same answer with no shared state.
+- **Stating the security edge plainly.** Making the pick deterministic lets a direct client choose its arm. I bounded what that allows and documented it instead of hiding it.
+- **Guarding both paths of a fix.** A mutation check proved the test also fails if the random path disappears, not only if the deterministic path breaks.

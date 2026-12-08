@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 340" width="760" height="340" role="img" aria-labelledby="t d" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title id="t">FP32 reduction order of one RMSNorm row under the decode and prefill schedules, before and after</title>
+<desc id="d">Before: at hidden size 4096 the decode schedule gives each thread 1 vector over 8 warps and sums 8 warp partials, while the prefill schedule gives each thread 2 vectors over 4 warps, so vectors t and t plus 128 merge inside one thread before any warp sum, and the FP32 sum differs. After: every vector step reduces to a group indexed by its position in the row, groups 0 to 7, and both schedules add the groups in the same pairwise tree, so the sum is identical.</desc>
+<style>.bg{fill:#fcfcfb}.ink{fill:#0b0b0b}.ink2{fill:#52514e}.box{fill:#f3f2ef;stroke:#d6d5d0}.bad{fill:#fbe9e5;stroke:#d0452b}.good{fill:#e6effa;stroke:#2a78d6}.badt{fill:#b3361f}.goodt{fill:#1f5fae}.mono{font-family:ui-monospace, SFMono-Regular, Menlo, monospace}.line{stroke:#9b9a95;fill:none}.arrow{fill:#9b9a95}@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.ink{fill:#ffffff}.ink2{fill:#c3c2b7}.box{fill:#24241f;stroke:#3d3d38}.bad{fill:#3a201b;stroke:#ef6a4f}.good{fill:#1b2a3d;stroke:#3987e5}.badt{fill:#ef8a73}.goodt{fill:#79acef}.line{stroke:#6f6e69}.arrow{fill:#6f6e69}}</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 0 L8 4 L0 8 z"/></marker></defs>
+<rect class="bg" x="0" y="0" width="760" height="340" rx="8"/>
+<text class="ink" x="40" y="34" font-size="17" font-weight="600">One row, two schedules, one FP32 order</text>
+<text class="ink2" x="40" y="54" font-size="12.5">Hidden size 4096, 32-byte vectors: 256 vectors per row, 8 groups of 32</text>
+
+<text class="ink" x="40" y="96" font-size="14" font-weight="600">Before</text>
+<rect class="box" x="140" y="74" width="250" height="40" rx="6"/>
+<text class="ink2 mono" x="265" y="98" font-size="11" text-anchor="middle">decode: 256 thr x 1 vec, 8 warps</text>
+<rect class="bad" x="140" y="122" width="250" height="40" rx="6" stroke-width="1.5"/>
+<text class="badt mono" x="265" y="146" font-size="11" text-anchor="middle">prefill: 128 thr x 2 vec, 4 warps</text>
+<line class="line" x1="390" x2="428" y1="94" y2="94" marker-end="url(#a)"/>
+<line class="line" x1="390" x2="428" y1="142" y2="142" marker-end="url(#a)"/>
+<rect class="box" x="430" y="74" width="170" height="40" rx="6"/>
+<text class="ink2 mono" x="515" y="98" font-size="11" text-anchor="middle">w0+w1+...+w7</text>
+<rect class="bad" x="430" y="122" width="170" height="40" rx="6" stroke-width="1.5"/>
+<text class="badt mono" x="515" y="146" font-size="11" text-anchor="middle">(v_t+v_t+128) first</text>
+<text class="badt" x="620" y="113" font-size="12.5" font-weight="600">sum differs</text>
+<text class="badt" x="620" y="131" font-size="12">bf16 may flip</text>
+
+<line class="line" x1="40" x2="720" y1="186" y2="186" stroke-width="1"/>
+
+<text class="ink" x="40" y="214" font-size="14" font-weight="600">After</text>
+<text class="ink2" x="40" y="232" font-size="12">group = vec / 32</text>
+<rect class="good" x="140" y="200" width="250" height="40" rx="6" stroke-width="1.5"/>
+<text class="goodt mono" x="265" y="224" font-size="11" text-anchor="middle">decode: step 0 → g0..g7</text>
+<rect class="good" x="140" y="248" width="250" height="40" rx="6" stroke-width="1.5"/>
+<text class="goodt mono" x="265" y="272" font-size="11" text-anchor="middle">prefill: steps 0,1 → g0..g7</text>
+<line class="line" x1="390" x2="428" y1="220" y2="236" marker-end="url(#a)"/>
+<line class="line" x1="390" x2="428" y1="268" y2="252" marker-end="url(#a)"/>
+<rect class="good" x="430" y="222" width="170" height="44" rx="6" stroke-width="1.5"/>
+<text class="goodt mono" x="515" y="248" font-size="11" text-anchor="middle">pairwise tree g0..g7</text>
+<text class="goodt" x="620" y="240" font-size="12.5" font-weight="600">same bits</text>
+<text class="goodt" x="620" y="258" font-size="12">at any batch size</text>
+<text class="ink2" x="40" y="318" font-size="12">CPU emulation: 0 mismatches over all 1393 differing schedule pairs. L4: 3343 kernel tests pass.</text>
+</svg>

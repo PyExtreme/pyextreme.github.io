@@ -1,0 +1,128 @@
+---
+title: "Making SGLang's RMSNorm kernel give the same bits at any batch size"
+description: "Fixed SGLang's JIT RMSNorm kernel producing different BF16 outputs for the same row depending on how many tokens were in the batch, by reducing each row in a fixed FP32 order on both token-count schedules."
+lede: "SGLang's fused add RMSNorm picks one of two kernel schedules by token count, and the same row came out with different BF16 bits on either side of the 512-token threshold. The two schedules split a row over different numbers of threads, and the kernel's FP32 sum of squares followed the thread layout. I had no local GPU, so the fix was designed and checked against a bit-exact CPU emulation of the kernel's reduction order, then confirmed on a rented L4."
+project: "SGLang"
+repository: "sgl-project/sglang"
+repositoryUrl: "https://github.com/sgl-project/sglang"
+issueNumber: "#56201"
+contributionType: "Numerical correctness"
+technicalArea: "LLM inference kernels / CUDA RMSNorm batch invariance"
+status: "PR Open"
+prMerged: false
+date: "2026-12-08"
+complexity: "Hard"
+impact: 10
+issueUrl: "https://github.com/sgl-project/sglang/issues/56201"
+prUrl: "https://github.com/sgl-project/sglang/pull/56324"
+stack:
+  - "CUDA"
+  - "C++"
+  - "Python"
+  - "PyTorch"
+  - "SGLang"
+  - "AWS"
+highlight: "Made SGLang's RMSNorm kernel token-count invariant across both of its schedules"
+shortSummary: "SGLang's JIT RMSNorm family switches between a decode and a prefill schedule at a token-count threshold, and the two split a row over different thread counts. The kernel folded each thread's vectors into one FP32 chain before the warp sums, so the reduction order, and some BF16 outputs, changed with batch size. I gave each vector step its own warp reduce and summed the groups in a fixed pairwise tree indexed by position in the row. A CPU emulation of the kernel order showed 0 mismatches over all 1393 differing schedule pairs. On an L4, the new bitwise test failed 12 of 14 cases on main and the full 3343-test file passes with the fix."
+concepts:
+  - "Batch invariance as a correctness property"
+  - "Emulating GPU arithmetic order on a CPU"
+  - "Picking a reduction order by data position, not thread layout"
+  - "Measuring the cost and saying where it lands"
+  - "Correcting my own earlier claim"
+---
+
+## Context: two schedules for one kernel
+
+[SGLang](https://github.com/sgl-project/sglang) is an LLM serving engine. Every transformer layer runs RMSNorm, usually fused with the residual add. A recent change (#47503) moved these into one JIT CUDA template tuned for Blackwell and gave it two schedules: a decode schedule for small batches and a prefill schedule above a threshold (512 tokens, or 128 for hidden sizes up to 1536). Python picks the schedule from the token count on every call.
+
+[Issue #56201](https://github.com/sgl-project/sglang/issues/56201), filed from a GB300 run, showed `fused_add_rmsnorm` returning different BF16 values for the same rows at 512 tokens and 513 tokens.
+
+## Symptom: the same row, different bits
+
+Running the same input rows once in a batch of 512 and once in a batch of 513 gave 26 differing output values on GB300. Both results are within 1 ulp of a reference, so the existing tests, which check 1-ulp closeness to a reference, never caught it. But a serving engine that changes a row's output depending on what else is in the batch is not batch invariant: a request's numbers depend on how many other requests share its batch.
+
+I'm on a Mac with no CUDA, so I wrote a CPU emulation of the kernel's exact FP32 reduction order (squares of BF16 values are exact in FP32, and the butterfly and warp sums follow the kernel source). On 512 random rows at hidden size 4096 it showed 230 rows with a different FP32 sum and 8 flipped BF16 outputs.
+
+![Before: at hidden size 4096 the decode schedule gives each thread 1 vector over 8 warps, the prefill schedule gives each thread 2 vectors over 4 warps, so the FP32 partial sums are grouped differently and the sum differs. After: each vector step reduces to a group indexed by its position in the row, and both schedules add groups 0 to 7 in the same pairwise tree.](/images/sglang-56201/reduction-order.svg)
+
+## Root cause: the reduction order followed the thread layout
+
+In `python/sglang/kernels/jit/csrc/elementwise/rmsnorm.cuh`, `rmsnorm_kernel` has each thread accumulate all of its vectors into two FP32 chains, add them, run a warp butterfly, then sum the warp partials through shared memory. At hidden size 4096 with 32-byte vectors, the decode schedule uses 256 threads per row (one vector each, 8 warps) and the prefill schedule uses 128 (two vectors each, 4 warps). In the prefill run, vectors `t` and `t + 128` share a chain before any cross-thread sum, so the FP32 association differs, `rsqrt` moves by an ulp for some rows, and some BF16 outputs flip.
+
+The kernel before #47503 picked threads from the hidden size only, so this is a regression. Running `_schedule_rmsnorm` over every supported hidden size showed it was wider than the issue: fused add differed at 927 of 1023 sizes on 32-byte vectors and 464 on 16-byte vectors, and plain RMSNorm at hidden size 3072.
+
+## Constraints
+
+- **Keep both schedules.** #47503's tuning was measured, and the issue author asked to keep it.
+- **No local GPU.** Every design had to be checked in emulation first, and the first real compile would be on rented hardware or CI.
+- **Hot path.** RMSNorm runs twice per layer per token. Extra shuffles and a longer serial add chain show up at batch size 1.
+- **Existing tolerances.** Output may move against today's bits, but must stay within the 1-ulp (2 for the HF form) bounds the tests enforce.
+
+## Design
+
+**Chosen: one partial per vector step, combined in a fixed order.** Each vector step `i` gets its own accumulation chain and warp reduce, and its partial goes to group `i * kWarpsPerRow + warp`. When the two schedules differ, a row always spans whole warps, so that group index equals `vec / 32`, a property of the data position, not the thread layout. The groups are then summed in the same order on both schedules. An exhaustive emulation over all 1393 differing decode/prefill schedule pairs on both vector widths found 0 disagreements.
+
+My first version summed the groups sequentially. On the L4 it was within 2% on most shapes but up to 14% slower at hidden size 16384 with one token, and its error against the reference roughly doubled because of the long serial chain. I replaced it with a fixed pairwise tree over the group index (zero slots past the count, so any power-of-two span gives the same bits). The tree has a lower mean relative error than main at hidden size 16384 in emulation (3.4e-8 vs 5.0e-8).
+
+Rejected:
+- **Same threads per row for both schedules (Python only).** Two lines and bit-exact, but it throws away #47503's tuning, which the issue asked to keep.
+- **Canonicalize only the final cross-warp sum.** The dependence is inside each thread's chain, before that sum.
+- **Gate the new order to schedules that differ.** Extra template plumbing to avoid 1-ulp moves that are within tolerance. Kept as a fallback if maintainers object.
+- **Point users to deterministic mode.** Default serving hits this kernel, and it's a regression.
+
+## The fix
+
+```cpp
+template <uint32_t kCount, uint32_t kLo, uint32_t kSpan, typename P>
+SGL_DEVICE float pairwise_sum(const P& p) {
+  if constexpr (kLo >= kCount) {
+    return 0.0f;
+  } else if constexpr (kSpan == 1) {
+    return p[kLo];
+  } else {
+    return pairwise_sum<kCount, kLo, kSpan / 2>(p) + pairwise_sum<kCount, kLo + kSpan / 2, kSpan / 2>(p);
+  }
+}
+```
+
+```cpp
+for (uint32_t i = 0; i < kVecsPerThread; ++i) {
+  float acc0 = 0.0f, acc1 = 0.0f;
+  // ... sum of squares for vector step i ...
+  const float partial = warp::reduce_sum<kReduceLanes>(acc0 + acc1);
+  if constexpr (kWarpsPerRow > 1) {
+    if (lane_id == 0) s_partial[row_in_cta][i * kWarpsPerRow + warp_in_row] = partial;
+  } else {
+    group[i] = partial;
+  }
+}
+// one barrier, then pairwise_sum over the groups
+```
+
+Output now moves by at most 1 ulp (2 for HF) against today's bits for any schedule with more than one warp per row, including decode. In my claim comment I had said decode bits wouldn't change; that was true for the sequential version, not the tree, so the PR corrects it.
+
+I also changed `_assert_close_16` to use `rtol=1e-2 * max_ulp`. The HF path allows 2 ulp, but 2 BF16 ulp can be 1.56% relative, so the old `rtol=1e-2` contradicted it. Main already fails one nightly HF case on L4 because of that.
+
+## Verification
+
+I wrote `test_rmsnorm_token_count_invariant` first. It runs each case on all rows (prefill schedule) and in chunks of `threshold` rows (decode schedule), and compares the outputs as int16 views bit for bit, plus the residual for fused add. Cases: fused add at hidden sizes 1024, 2880, 3072, 4096, 7168 and 12288, plain at 3072, BF16 and FP16.
+
+I rented a spot L4 (sm_89, 16-byte vectors) for about 75 minutes, roughly $1:
+
+| Run on L4 | Result |
+|---|---|
+| New test on main | 12 failed, 2 passed (fused 12288 uses the same thread count on both schedules with 16-byte vectors) |
+| Full `test_rmsnorm.py` with the fix | 3343 passed |
+| Benchmark, D 1024 to 16384, N 1 to 8192 | median +0.05%, all N ≥ 64 within 3% |
+| Worst cases, N = 1 | fused 16384: 4.50 to 5.27 µs; plain 16384: 3.89 to 4.39 µs |
+
+Not run: Blackwell (32-byte vectors and the mixed BF16 FMA path that serving actually uses), AMD, and end-to-end model accuracy. The emulation covers every differing schedule pair on both vector widths, but the PR asks the issue author to run the benchmark on B200 or GB300 before and after, and names one CI test (`test_fused_all_reduce_push`) that uses this kernel as a reference with a tight mismatch budget. If the single-token cost matters on SM100, the last step can become a lane-parallel sum that keeps the same order.
+
+## Core concepts this exercised
+
+- **Batch invariance as a correctness property.** Results within 1 ulp of a reference can still be wrong if they depend on unrelated rows in the batch. The test checks bit equality across schedules, not closeness to a reference.
+- **Emulating GPU arithmetic order on a CPU.** A faithful model of the kernel's FP32 association let me find the cause, check every schedule pair and compare designs before touching a GPU.
+- **Picking a reduction order by data position, not thread layout.** Indexing partials by where the data sits in the row made the order a property of the input, so any thread count gives the same answer.
+- **Measuring the cost and saying where it lands.** The first fix was correct but slower and less accurate at large hidden sizes. Benchmarks moved me to a tree, and the remaining single-token cost is in the PR with a follow-up option.
+- **Correcting my own earlier claim.** The final design changed decode bits slightly, contrary to what I said in the issue, so the PR says so up front.
