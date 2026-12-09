@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 340" width="760" height="340" role="img" aria-labelledby="t d" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title id="t">Protection identity per entrypoint, before and after</title>
+<desc id="d">One Router whose global protection identity names Claude Code's headers receives a Codex request that carries session-id and thread-id. Before: protection reads only the configured x-claude-code headers, so the Codex request gets no protection key and its session is not held on one model. After: requestProtection reads the vllm-sr/codex entrypoint's identity: {}, which falls back to the headers the harnesses send, so the request is keyed on session-id and thread-id and a later turn is held with hold_current. The vllm-sr/claude-code entrypoint keeps the global identity.</desc>
+<style>.bg{fill:#fcfcfb}.ink{fill:#0b0b0b}.ink2{fill:#52514e}.box{fill:#f3f2ef;stroke:#d6d5d0}.bad{fill:#fbe9e5;stroke:#d0452b}.good{fill:#e6effa;stroke:#2a78d6}.badt{fill:#b3361f}.goodt{fill:#1f5fae}.mono{font-family:ui-monospace, SFMono-Regular, Menlo, monospace}.line{stroke:#9b9a95;fill:none}.arrow{fill:#9b9a95}@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.ink{fill:#ffffff}.ink2{fill:#c3c2b7}.box{fill:#24241f;stroke:#3d3d38}.bad{fill:#3a201b;stroke:#ef6a4f}.good{fill:#1b2a3d;stroke:#3987e5}.badt{fill:#ef8a73}.goodt{fill:#79acef}.line{stroke:#6f6e69}.arrow{fill:#6f6e69}}</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 0 L8 4 L0 8 z"/></marker></defs>
+<rect class="bg" x="0" y="0" width="760" height="340" rx="8"/>
+<text class="ink" x="30" y="34" font-size="17" font-weight="600">Each entrypoint now names the headers that key a session</text>
+<text class="ink2" x="30" y="54" font-size="12.5">One Router, global identity set to Claude Code's headers, a Codex request on vllm-sr/codex</text>
+
+<text class="ink" x="30" y="112" font-size="14" font-weight="600">Before</text>
+<rect class="box" x="110" y="82" width="170" height="64" rx="6"/>
+<text class="ink2 mono" x="195" y="109" font-size="11" text-anchor="middle">session-id: cx</text>
+<text class="ink2 mono" x="195" y="127" font-size="11" text-anchor="middle">thread-id: cx-child</text>
+<line class="line" x1="280" x2="304" y1="114" y2="114" marker-end="url(#a)"/>
+<rect class="box" x="306" y="82" width="190" height="64" rx="6"/>
+<text class="ink" x="401" y="106" font-size="13" font-weight="600" text-anchor="middle">Global identity only</text>
+<text class="ink2 mono" x="401" y="126" font-size="11" text-anchor="middle">x-claude-code-session-id</text>
+<line class="line" x1="496" x2="520" y1="114" y2="114" marker-end="url(#a)"/>
+<rect class="bad" x="522" y="82" width="218" height="64" rx="6" stroke-width="1.5"/>
+<text class="badt" x="631" y="106" font-size="13" font-weight="600" text-anchor="middle">No protection key</text>
+<text class="badt mono" x="631" y="126" font-size="11" text-anchor="middle">session not held</text>
+<text class="ink2" x="306" y="168" font-size="12">named headers turn the harness defaults off</text>
+
+<line class="line" x1="30" x2="740" y1="190" y2="190" stroke-width="1"/>
+
+<text class="ink" x="30" y="244" font-size="14" font-weight="600">After</text>
+<rect class="box" x="110" y="214" width="170" height="64" rx="6"/>
+<text class="ink2 mono" x="195" y="241" font-size="11" text-anchor="middle">session-id: cx</text>
+<text class="ink2 mono" x="195" y="259" font-size="11" text-anchor="middle">thread-id: cx-child</text>
+<line class="line" x1="280" x2="304" y1="246" y2="246" marker-end="url(#a)"/>
+<rect class="good" x="306" y="214" width="190" height="64" rx="6" stroke-width="1.5"/>
+<text class="goodt" x="401" y="238" font-size="13" font-weight="600" text-anchor="middle">requestProtection(ctx)</text>
+<text class="goodt mono" x="401" y="258" font-size="11" text-anchor="middle">codex: identity {}</text>
+<line class="line" x1="496" x2="520" y1="246" y2="246" marker-end="url(#a)"/>
+<rect class="good" x="522" y="214" width="218" height="64" rx="6" stroke-width="1.5"/>
+<text class="goodt" x="631" y="238" font-size="13" font-weight="600" text-anchor="middle">Keyed and held</text>
+<text class="goodt mono" x="631" y="258" font-size="11" text-anchor="middle">hold_current</text>
+<text class="ink2" x="306" y="300" font-size="12">identity: {} reads the headers each harness sends</text>
+<text class="ink2" x="306" y="318" font-size="12">vllm-sr/claude-code keeps the global identity</text>
+</svg>

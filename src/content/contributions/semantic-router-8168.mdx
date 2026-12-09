@@ -1,0 +1,153 @@
+---
+title: "Guarding tool results without giving up the tool-turn hold in vLLM Semantic Router"
+description: "Made vLLM Semantic Router check a held tool turn's new tool results with only the recipe's guard rules, so turning on a jailbreak, PII or keyword guard over tool results no longer forces a full re-routing of every step in an agent's tool loop."
+lede: "vLLM Semantic Router can hold an agent's routing decision across the tool calls of one instruction, so the loop stays on the model that planned it. Adding any jailbreak or PII guard over tool results switched that hold off for the whole recipe. The hard part was keeping the hold without ever skipping a refusal the router makes today."
+project: "vLLM Semantic Router"
+repository: "vllm-project/semantic-router"
+repositoryUrl: "https://github.com/vllm-project/semantic-router"
+issueNumber: "#8168"
+contributionType: "Feature"
+technicalArea: "LLM request routing / agent tool-loop protection"
+status: "PR Open"
+prMerged: false
+date: "2026-12-09"
+complexity: "Hard"
+impact: 10
+issueUrl: "https://github.com/vllm-project/semantic-router/issues/8168"
+prUrl: "https://github.com/vllm-project/semantic-router/pull/8374"
+stack:
+  - "Go"
+  - "Envoy ExtProc"
+  - "Kubernetes (Kind E2E)"
+  - "YAML config"
+highlight: "Kept agent tool loops on their planned model while still scanning every new tool result for prompt injection"
+shortSummary: "ReadsToolResults() counted every jailbreak or pii rule with input.tool_results as a routing read, so heldToolTurn dropped the hold and every clean tool turn was re-decided. Split it so only rules that route by tool results count, added ToolResultGuards(), and on a held turn ran only those guards through the existing signal path: clean keeps the hold, a match or failed scan falls through to the unchanged full evaluation. Keyword rules over tool results became guards too, which also closed a gap where main skipped them on held turns. Tests failed first, mutation checks on each part of the fix, Kind E2E left to CI."
+concepts:
+  - "Fail-safe fallbacks instead of new decision paths"
+  - "Separating what a rule reads from how a decision uses it"
+  - "Reusing the existing evaluation pipeline for a narrower pass"
+  - "Tests that pin current behavior as well as the change"
+  - "Mutation checks to prove each test guards something"
+---
+
+## Context: holding a decision across an agent's tool loop
+
+[vLLM Semantic Router](https://github.com/vllm-project/semantic-router) is an Envoy ExtProc router that picks a model backend for each LLM request. A recipe defines **signals** (jailbreak, PII, keyword, `systemone` questions to a small decision model) and **decisions** that combine them to choose a model.
+
+Coding agents send many requests per user instruction: one for the instruction, then one per tool step carrying the tool's output. With `hold_decision_on_tool_turns`, the router decides once on the user instruction and reuses that decision and model for the tool turns that follow (`heldToolTurn` and `applyToolTurnHold` in `pkg/extproc/router_learning_tool_turn_hold.go`). That keeps a plan on the strong model from being re-decided mid-loop, and it skips the decision-model call on each step.
+
+Tool results are also where prompt injection shows up, so operators want a jailbreak or PII guard reading them. [Issue #8168](https://github.com/vllm-project/semantic-router/issues/8168), opened by a maintainer, asked for both at once: guard the tool results on held turns without giving up the hold.
+
+## Symptom: one guard rule turns the hold off
+
+I reproduced it with the existing agent-session test config plus one rule, `jailbreak: [{name: injected, input: {tool_results: true}}]`, and a `guard` decision at priority 1000 that reads it. A scripted decision model answered `plan` for the instruction and `implement` afterwards:
+
+```
+ReadsToolResults() = true
+instruction:     decision=plan      model=strong roleCalls=1 jbCalls=1
+clean tool turn: decision=implement model=fast   roleCalls=2 jbCalls=2 method="static" action="allow_switch"
+--- FAIL: TestRepro8168GuardOnToolResultsKeepsTheHold
+```
+
+The tool result was clean, yet the turn asked the decision model again and moved from `plan` on the strong model to `implement` on the fast one. Turning on a guard meant losing the hold on every tool turn.
+
+![Before: ReadsToolResults returns true because of the jailbreak rule, heldToolTurn drops the hold, and the clean tool turn is re-decided from plan on the strong model to implement on the fast model. After: the held turn runs only the tool-result guards. A clean result keeps plan on the strong model; a match or failed scan falls through to the normal full evaluation and the guard decision.](/images/semantic-router-8168/guard-held-turn.svg)
+
+## Root cause: one flag for two different kinds of reads
+
+`ReadsToolResults()` in `pkg/classification/classifier_signal_usage.go` returned true for any used request-stage application rule with `input.tool_results`, not only `systemone` rules that route by tool output. `heldToolTurn` drops the hold whenever it is true, because a recipe that routes by tool results has to be re-evaluated each step.
+
+So a guard, which only asks "did this match?", was treated like a routing rule. The obvious split does not work on its own: `applyToolTurnHold` runs no signals at all, so if guards stopped counting, the turn would be held and the guard would never read the tool result.
+
+## Constraints
+
+- **Never miss a refusal main makes today.** A held turn must end up either as today's hold or as today's full evaluation, never something in between.
+- **Some guards are not just guards.** A decision can read a jailbreak score through a predicate (`gte: 0.3`), a label, or a projection. Those rules route by the tool result and must keep disabling the hold.
+- **Unknown and unscanned results.** `on_unscanned` (for example an image-only tool result) and `on_unknown` (a failed scan) must behave exactly as on a user turn.
+- **Only the new step.** Jailbreak input already keeps only the trailing step's tool results as current. Rescanning the whole loop would undo that.
+- **Open maintainer PRs.** Two in-flight PRs edit `heldToolTurn`, so the diff in that file had to stay small.
+
+## Design
+
+I posted the plan on the issue before coding, including the cost of the fallback and a keyword gap I had found.
+
+**Chosen: a guard-only gate with a fall-through.** `ReadsToolResults()` now counts only routing reads: `systemone` rules, and guard rules that a condition reads by predicate or label or that a projection reads. A new `ToolResultGuards()` returns the rest. On a held turn the router runs just those guards through the normal signal path. If nothing matched and nothing failed, the hold stands. Otherwise the turn falls through to the existing full evaluation, so the guard decision, `on_unknown`, overload handling and Replay all behave as they do on a user turn. A flagged turn pays a rescan plus one decision-model call, and a clean turn pays only the guard scan.
+
+**Rejected: route a match straight to the guard decision, derived from config.** This was my first recommendation. A design review probed it and found that a lower decision reading the same jailbreak rule by predicate could win, that a fail-open guard under a decision that fails the request would be held instead of failing, and that it only covered a single top-ranked decision. Each of those would have been a regression against main.
+
+**Rejected: run the decision engine over only the guard signals.** Signals that were not evaluated read as false, so `AND(jailbreak, domain)` would silently never fire.
+
+**Rejected: only split the flag.** The turn would be held and the guard skipped.
+
+**Rejected: narrowing PII to the trailing step.** That changes what a PII rule reads, which the issue did not ask for. PII and keyword rules still read every tool result in the request, as main does on every turn.
+
+## The fix
+
+The gate sits inside the existing hold branch of `performDecisionEvaluation`, so a turn that does not pass simply continues down the normal path:
+
+```diff
+ 	if hold, ok := r.heldToolTurn(originalModel, signalInput.conversationFacts, ctx, candidates); ok {
+-		return r.applyToolTurnHold(hold, originalModel, signalInput, history.currentUserMessage, ctx)
++		passes, err := r.toolTurnGuardPasses(originalModel, signalInput, history.nonUserMessages, ctx)
++		if err != nil {
++			return "", 0, entropy.ReasoningDecision{}, "", err
++		}
++		if passes {
++			return r.applyToolTurnHold(hold, originalModel, signalInput, history.currentUserMessage, ctx)
++		}
+ 	}
+```
+
+`toolTurnGuardPasses` in the new `router_learning_tool_turn_guard.go` scopes `evaluateSignalsForDecision` to the guard rules, and a turn is clean only if no guard key appears among the matches or in `SignalErrors`:
+
+```go
+for key := range signals.SignalErrors {
+	if guards[strings.ToLower(key)] {
+		return false
+	}
+}
+```
+
+On the classification side, `SignalEvaluationInput` gained a rule set that `evaluateBaseSignals` uses instead of the full list of used signals, and signal groups and projections are skipped for that pass.
+
+An independent code review found one blocking gap: keyword rules over tool results were not guards, so a recipe like `OR(jailbreak, credential keyword)` would hold a turn that main refuses today. Keyword rules with `input.tool_results` are now guards too. That also fixed the gap I had flagged on the issue, where main skipped keyword guards on held turns entirely.
+
+The PR also adds a `protection-tool-turn-guard` E2E case to the progress-gate profile and updates the protection, jailbreak, PII and keyword docs in English, with the matching Simplified Chinese pages. In all, 25 files, +792/-33.
+
+## Verification
+
+The new extproc tests were written before the fix. Four failed on main because the hold was dropped. Two passed on main on purpose, to pin the fall-through to full evaluation:
+
+| Test | What it checks | On main |
+|---|---|---|
+| `TestToolTurnGuardKeepsTheHoldOnACleanToolTurn` | One role question in total, the guard reads the tool result, Replay records the guard and the hold | Fail |
+| `TestToolTurnGuardRefusesAPlantedInstruction` | A planted instruction in a tool result gets the guard decision | Fail |
+| `TestToolTurnGuardReadsOnlyTheNewToolResults` | The second held turn's guard sees only its own step | Fail |
+| `TestToolTurnGuardResolvesAnUnreadableToolResultAsOnUnscanned` | Image-only result holds by default, `on_unscanned: unknown` goes to the guard | Fail |
+| `TestToolTurnGuardResolvesAFailedScanAsOnUnknown` | A failed scan fails closed to the guard, or fails the request when the decision says so | Pass |
+| `TestToolTurnGuardReadByValueStillEvaluatesEveryTurn` | A decision reading the guard's score still evaluates every tool turn | Pass |
+| `TestToolTurnGuardRunsKeywordRulesOverToolResults` | A credential in a tool result ends the hold, with the keyword rule alone or beside jailbreak | Fail |
+
+`TestToolResultGuardsAreTheRulesReadOnlyByTheirMatch` covers the split in nine cases (match, by value, by label, in a projection, keyword, `systemone`) and does not build without the fix.
+
+I then broke each part of the fix and checked that a test caught it: ignoring `SignalErrors` failed the failed-scan test, ignoring the guard result failed three tests, skipping the scan failed five, ignoring predicate reads failed the by-value test, and dropping keyword matches failed the keyword test.
+
+Ran locally on macOS:
+
+- `go test ./pkg/extproc -run 'TestToolTurn|TestKeepCurrentModel'`: pass
+- `go test` on `pkg/classification`, `pkg/config`, `pkg/extproc`: pass, except `TestFallbackHTTPDispatchTrustsTheBackendCA` and `TestRoutingSessionMatchesExtProcAdapter`, which fail the same way on unmodified main on my machine (macOS trust roots, Go 1.27 gzip bytes)
+- `docs-check-translation-coverage`, `docs-i18n-shell-test`, `docs-config-check`, `config-schema-check`, `generated-contract-check`, `build-e2e`, `test-e2e-unit`, `dashboard-check`: pass
+- golangci-lint on the changed router and E2E packages: 0 issues
+- `harness-check` and `vllm-sr-test` have failures that also happen on clean main here (macOS temp paths, Dockerfile and connect tests)
+
+After rebasing onto the latest main before opening the PR, I re-ran the build, vet, the three package suites, the new tests and golangci-lint with the same results.
+
+The extproc tests run through the request handler with a scripted decision model, not a deployed gateway. I did not run the Kind cluster locally, so the `protection-tool-turn-guard` E2E case is left to CI.
+
+## Core concepts this exercised
+
+- **Fail-safe fallbacks instead of new decision paths.** Every held turn ends either as today's hold or as today's full evaluation. Nothing new decides a refusal, so the change cannot miss one that main makes.
+- **Separating what a rule reads from how a decision uses it.** The same jailbreak rule is a guard when a decision only checks its match, and a routing input when a decision reads its score. Walking the decision tree for predicates, labels and projections made that distinction explicit.
+- **Reusing the existing evaluation pipeline for a narrower pass.** Scoping the existing signal evaluation to a rule set kept deadlines, windowed scans, `on_unscanned`, `on_unknown`, Replay and latency tracing working without copying them.
+- **Tests that pin current behavior as well as the change.** Two tests pass on main by design. They lock in the fall-through, so a later shortcut that skips full evaluation would break them.
+- **Mutation checks to prove each test guards something.** Removing each part of the fix in turn and watching a specific test fail is what showed the keyword gap was real and the new tests were not passing by accident.

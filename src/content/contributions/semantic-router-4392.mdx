@@ -1,0 +1,170 @@
+---
+title: "Streaming OpenAI SSE answers through a full-duplex gateway in vLLM Semantic Router"
+description: "Taught vLLM Semantic Router to answer FULL_DUPLEX_STREAMED response bodies, so streamed answers behind agentgateway reach the client event by event instead of all at once or cut off after the first event."
+lede: "Behind agentgateway, a streamed OpenAI answer from vLLM Semantic Router either arrived all at once or stopped after the first event. The router only knew one way to answer a response body, and the gateway read that answer as the end of the stream. Fixing it meant following the response mode the gateway actually negotiated without breaking Envoy, JSON bodies or the header changes the router makes after reading a full answer."
+project: "vLLM Semantic Router"
+repository: "vllm-project/semantic-router"
+repositoryUrl: "https://github.com/vllm-project/semantic-router"
+issueNumber: "#4392"
+contributionType: "Bug fix"
+technicalArea: "LLM request routing / Envoy ExtProc streaming"
+status: "Implementation"
+prMerged: false
+date: "2026-12-09"
+complexity: "Hard"
+impact: 11
+issueUrl: "https://github.com/vllm-project/semantic-router/issues/4392"
+stack:
+  - "Go"
+  - "Envoy ExtProc"
+  - "gRPC"
+  - "agentgateway"
+  - "Server-Sent Events"
+  - "Kubernetes"
+highlight: "Made streamed answers stream again behind agentgateway in vLLM Semantic Router"
+shortSummary: "The router read only the request body mode from protocol_config, always asked for STREAMED on SSE responses and answered every response body message with a plain Body mutation. agentgateway ignores STREAMED and, in FULL_DUPLEX_STREAMED, treats a Body mutation as the end of the body. The router now follows the negotiated response mode: SSE parts go back as streamed_response, other bodies are read whole behind a held header reply with a size bound, and response trailers end the body. Ten handler-level tests, two review rounds, raw Envoy E2E updated."
+concepts:
+  - "Following a negotiated protocol instead of assuming one"
+  - "Why the smallest fix can be the harmful one"
+  - "Holding a reply to keep ordering guarantees"
+  - "Bounding memory with every limit in the path"
+  - "Being explicit about what a test proves"
+---
+
+## Context: a router that sits inside the gateway's response path
+
+[vLLM Semantic Router](https://github.com/vllm-project/semantic-router) picks a model backend for each LLM request. It runs as an Envoy External Processor (ExtProc): the gateway streams request and response headers, bodies and trailers to the router over gRPC, and the router answers each message with a reply that can change headers, rewrite the body or answer the client directly. On the response side it does caching, usage accounting, guards and protocol translation.
+
+The ExtProc protocol has several body modes. In `BUFFERED` the gateway collects the whole body first. In `STREAMED` it sends chunks one at a time. In `FULL_DUPLEX_STREAMED` chunks flow both ways independently, and every body reply has to carry the bytes for the client in a `streamed_response` field. The router already supported full duplex on the request side.
+
+[Issue #4392](https://github.com/vllm-project/semantic-router/issues/4392) reported that OpenAI SSE streaming did not work with [agentgateway](https://github.com/agentgateway/agentgateway), one of the gateways the project documents. The shipped agentgateway policy uses `requestBodyMode: FullDuplexStreamed`, `responseBodyMode: Buffered` and `allowModeOverride: true`.
+
+## Symptom: the answer arrives all at once, or stops after one event
+
+With the shipped policy, the router asks for `STREAMED` on SSE response headers so the answer can stream. agentgateway does not implement `STREAMED` (agentgateway#3306, still open) and keeps `Buffered`, so a `"stream": true` answer reached the client only once it was complete. Switching the policy to `responseBodyMode: FullDuplexStreamed` was worse: the client got one chunk and the stream ended. The reporter's workaround was `responseBodyMode: None`, which turns off the router's response features such as the cache.
+
+I reproduced it with a handler-level test that sends a `protocol_config` with a `FULL_DUPLEX_STREAMED` response, SSE response headers and two SSE chunks through `handleProcessRequest`:
+
+```
+go test ./pkg/extproc/ -run TestRepro4392 -count=1 -v
+reply 0: mode_override=response_body_mode:STREAMED body=<nil>
+reply 1: mode_override=<nil> body=body:"data: {...chunk...}\n\n"
+reply 2: mode_override=<nil> body=body:"data: {...}\n\n"
+--- FAIL: chunk 0: full-duplex response body reply must carry streamed_response
+```
+
+Reply 1 is a plain `Body` mutation. That is the point where agentgateway ends the client's stream.
+
+![Before: the Router answers SSE chunk 1 with a plain Body mutation, the gateway treats it as the end of the body, chunks 2 to n are never sent and the client sees one event. After: every chunk goes back as a streamed_response, only the last one carries end_of_stream, and the client sees every event.](/images/semantic-router-4392/full-duplex-sse.svg)
+
+## Root cause: the router never read the response mode
+
+In `processor_core.go`, `handleProcessRequest` recorded only `GetRequestBodyMode()` from the gateway's `ProtocolConfiguration`. The response body mode was never read, so the router had no idea a response was full duplex. From there:
+
+- `buildResponseHeadersContinueResponse` in `processor_res_header_runtime.go` always asked for `STREAMED`, whatever the gateway had negotiated.
+- Every response body reply was a `BodyMutation_Body` or a bare CONTINUE. In agentgateway's `handle_response_for_response_mutation` (`mutation.rs`), a `Body` mutation is forwarded and then treated as end of stream. Only `StreamedResponse` keeps the stream open.
+- Response trailers fell through to `processUnknownRequest`, which answers with a request body reply. In full duplex a response body can end at its trailers.
+
+I read agentgateway's behavior from its ext_proc source rather than running it, and wrote the tests to match that source.
+
+## Constraints: why the obvious fixes were wrong
+
+- **Envoy behaves differently from agentgateway.** Envoy ignores every `mode_override` when either configured body mode is `FULL_DUPLEX_STREAMED` (`ext_proc.cc`), and in full duplex it rejects a `Body` mutation or bare CONTINUE as a "spurious message" (`processor_state.cc`). The router gets the same `protocol_config` from both gateways, so it cannot tell them apart.
+- **Header changes on body replies are dropped in full duplex.** For JSON answers the router edits headers after reading the body, for example removing `content-encoding` after decompressing a gzip answer, or adding cost and warning headers. Those changes ride on the body reply, which a full-duplex gateway ignores.
+- **Some answers must be read whole.** JSON, error, speech and Looper bodies are parsed as complete documents. Parsing them chunk by chunk after the headers have already gone out would break them.
+- **The shared reply builders stay put.** The package's `AGENTS.md` notes that the phase reply builders are shared with routing sessions, and parity goldens pin their output. Every change had to be on the send side.
+
+## Design
+
+**Rejected: a config knob to ask for a full-duplex override instead of `STREAMED`.** This was the reporter's suggestion. Envoy ignores overrides when the request side is full duplex, so on Envoy every SSE reply would then fail as a spurious message. It would also add a gateway-specific setting to the config contract that becomes dead once agentgateway implements `STREAMED`.
+
+**Rejected: only reframe SSE replies as `streamed_response`.** This was my first recommendation. A design review showed it was a harmful half-fix: every non-SSE body would be parsed per message after its headers were sent, giving a 502 after a 200, gzip bytes still labelled gzip, and double usage for speech. It would also not let anyone change the shipped policy, so it fixed the issue for nobody.
+
+**Chosen: follow the negotiated response mode, the way the request side already does.**
+
+- Record `FULL_DUPLEX_STREAMED` for the response and drop the `mode_override` under it.
+- Stream SSE parts back as `streamed_response`, one per message, with `end_of_stream` only on the last.
+- Read every other body whole and hold the response header reply until the body stage answers, so its header changes are merged into the held reply.
+- Bound that buffer and answer with a 502 before anything reaches the client if it is exceeded.
+- Answer response trailers, which can end the body.
+
+## The fix
+
+The runtime change is small in the shared code: three hooks in `processor_core.go` and two fields in `request_context.go`.
+
+```diff
+ 		ctx.BufferedRequestBody = mode == http_ext.ProcessingMode_BUFFERED || mode == http_ext.ProcessingMode_BUFFERED_PARTIAL
++		ctx.FullDuplexResponseBody = protocolConfig.GetResponseBodyMode() == http_ext.ProcessingMode_FULL_DUPLEX_STREAMED
+ 	}
+ ...
++	case *ext_proc.ProcessingRequest_ResponseTrailers:
++		if ctx.FullDuplexResponseBody {
++			return r.processResponseTrailers(stream, ctx)
++		}
++		return processUnknownRequest(stream, v)
+```
+
+The rest lives in a new `processor_res_body_full_duplex.go`. `holdFullDuplexResponseHeaders` clears the override and holds the header reply when the body will be read whole or a guard is holding the stream. `sendFullDuplexResponseBodyReply` turns whatever the existing body stage produced into the shape full duplex requires. If a header reply is held, it goes first with the body stage's header changes merged in:
+
+```go
+body := part
+switch mutation := common.GetBodyMutation().GetMutation().(type) {
+case *ext_proc.BodyMutation_Body:
+	body = mutation.Body
+case *ext_proc.BodyMutation_ClearBody:
+	if mutation.ClearBody {
+		body = nil
+	}
+}
+...
+common.HeaderMutation = nil
+common.BodyMutation = &ext_proc.BodyMutation{
+	Mutation: &ext_proc.BodyMutation_StreamedResponse{
+		StreamedResponse: &ext_proc.StreamedBodyResponse{Body: body, EndOfStream: endOfStream},
+	},
+}
+```
+
+A body read whole is capped at `min(responseGuardHoldLimit, gRPC max message size - 64 KiB)`. Over that, the router logs a `full_duplex_response_over_limit` warning with the request ID, size and limit, and answers with a 502 in place of the held reply.
+
+I also switched the streaming E2E profile's raw Envoy full-duplex gateway to `response_body_mode: FULL_DUPLEX_STREAMED` with `response_trailer_mode: SEND`, so its existing JSON cases now cover the held header reply. The `envoy-full-duplex-routing` test gained a streamed-answer case. The English and Chinese agentgateway and streamed ExtProc docs now explain the `Buffered` versus `FullDuplexStreamed` trade-off. In all, 12 files, +689/-10.
+
+The shipped agentgateway policy still uses `Buffered`. Whether to switch it is a maintainer decision, so I asked on the issue instead of changing it in this branch.
+
+## Verification
+
+I wrote the tests in `processor_res_body_full_duplex_test.go` first. They run through `handleProcessRequest` with a mock gRPC stream, the same pattern as the request-side full-duplex tests. On unchanged code the six full-duplex tests failed, including a 502 after 200 from gunzipping each JSON chunk on its own, and the buffered control passed.
+
+| Test | What it checks |
+|---|---|
+| `TestFullDuplexResponseStreamsSSEParts` | One `streamed_response` per SSE part, `end_of_stream` only on the last, no `mode_override` |
+| `TestFullDuplexResponseReadsJSONWhole` | Gzip JSON split over two messages: no reply until the end, then the held header reply removes `content-encoding` |
+| `TestFullDuplexResponseReadsAClientJSONAnswerWhole` | A split JSON answer comes out the same as in buffered mode and is valid JSON |
+| `TestFullDuplexResponseTrailersEndTheBody` | Trailers end a streamed body, a whole JSON body and a headers-only response, and a body that already ended is read once |
+| `TestFullDuplexResponseOverTheLimitIsRefused`, `...OverTheMessageLimitIsRefused` | Oversized bodies get a 502 and no header reply |
+| `TestFullDuplexResponseFitsTheSmallestMessageLimit` | The limit stays positive at a 1 MB gRPC message size |
+| `TestFullDuplexResponseAnsweredAtItsHeadersReadsNoBody` | A fallback answered at the header stage reads no body |
+| `TestFullDuplexResponseHoldsAGuardedStream` | A guard-held stream: the guard's warning header rides on the held header reply |
+| `TestBufferedResponseKeepsItsReplies` | Without full duplex, nothing changes |
+
+Two rounds of independent code review followed. Round 1 found two blocking bugs. First, when the header stage already answered (a fallback returning 200), body messages the gateway had queued still ran the body stage, which meant a second reply and double usage and cache writes. Second, the size bound ignored the gRPC message limit. Round 2 approved, and pointed out that the message headroom left a limit of zero at a 1 MB gRPC setting, which I fixed. Each finding got a test that failed before its fix.
+
+Ran locally on macOS:
+
+- `go test ./pkg/extproc/ -run 'TestFullDuplexResponse|TestBufferedResponseKeepsItsReplies'`: all pass.
+- `go test ./pkg/extproc/`: passes except two tests that fail the same way on clean main on my Mac.
+- `make check` pre-commit hooks, `go vet`, golangci-lint (no issues in changed files), docs translation and i18n checks, `make build-e2e` and `make test-e2e-unit` (207/207): pass.
+
+Not run locally: the kind E2E (`make verify PROFILE=streaming`) is left to CI. There is no agentgateway E2E in the repo since it was removed, so the agentgateway side rests on unit tests modeled on its ext_proc source plus the raw Envoy E2E. I have not run agentgateway live.
+
+The fix is committed on a branch and the claim comment is on the issue. The PR is not open yet.
+
+Side finding, out of scope: outside full duplex, response trailers still get a request body reply from `processUnknownRequest`.
+
+## Core concepts this exercised
+
+- **Following a negotiated protocol instead of assuming one.** The gateway already told the router its response mode on the first message. Reading it, rather than always asking for `STREAMED`, made the same router correct behind Envoy and agentgateway without a gateway-specific knob.
+- **Why the smallest fix can be the harmful one.** Reframing only SSE replies looked like the minimal change, but a design review traced what it did to JSON, gzip and speech answers. Scoping the fix by what every body type needs, not by what the issue title mentions, avoided shipping a new bug.
+- **Holding a reply to keep ordering guarantees.** In full duplex the gateway drops header changes on body replies. Holding the header reply until the body stage answers keeps those changes, and keeps the headers, body, trailers order the protocol requires.
+- **Bounding memory with every limit in the path.** Reading a body whole needs a cap, and the first cap missed that the reply itself must fit in one gRPC message. A review caught it, and a test pins the smallest supported setting.
+- **Being explicit about what a test proves.** Handler-level tests and a raw Envoy E2E cover the router's side. agentgateway's behavior was read from its source, and I say so rather than claim a live run.

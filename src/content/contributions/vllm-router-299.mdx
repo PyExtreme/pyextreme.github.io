@@ -558,3 +558,4 @@ That gives routing policies meaningful information across requests instead of re
 - [vLLM Router repository](https://github.com/vllm-project/router)
 - [Issue #299 — PD discovery drops worker load state and bypasses cache-aware initialization](https://github.com/vllm-project/router/issues/299)
 - [Pull request #311 — Fix persistent worker state for discovered P/D routing](https://github.com/vllm-project/router/pull/311)
+- [Issue #703: Program prefill cache_aware tree is keyed by worker label, not request model/LoRA/cache_salt](https://github.com/vllm-project/router/issues/703), a follow-up I filed during review of #311: `select_program_prefill_index` keys the cache tree by the first worker's model label, which discovered workers do not carry, so prompts from different models, LoRA adapters and `cache_salt` values share one prefix tree. I claimed it for after #311 lands.

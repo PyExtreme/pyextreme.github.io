@@ -1,0 +1,96 @@
+---
+title: "Reporting an AIBrix encoder pod that kept getting work after it failed"
+description: "A bug report with a Go reproduction showing that the AIBrix gateway's encode stage keeps routing media items to a failing encoder pod, traced to encode pods having no failure signal at all. Closed by the maintainers as the same root cause as an existing prefill issue."
+lede: "While reviewing the AIBrix RFC for encode, prefill and decode disaggregation, I noticed that nothing stops the gateway from sending images to an encoder pod that has stopped working. I wrote a unit-level repro to measure it, and found that one load-balancing policy makes it worse: a pod that fails fast looks like the idlest encoder and draws most of the traffic."
+project: "AIBrix"
+repository: "vllm-project/aibrix"
+repositoryUrl: "https://github.com/vllm-project/aibrix"
+issueNumber: "#3795"
+contributionType: "Bug report with reproduction"
+technicalArea: "AI gateway / Multimodal encode stage"
+status: "Closed"
+prMerged: false
+date: "2026-12-08"
+complexity: "Simple"
+impact: 7
+issueUrl: "https://github.com/vllm-project/aibrix/issues/3795"
+stack:
+  - "Go"
+  - "Kubernetes"
+  - "HTTP"
+shortSummary: "Reported that the AIBrix gateway keeps sending media items to a failing encoder pod, because encode failures are only logged and counted and encode pods are excluded from the pod blacklist. A Go repro with a fake transport showed a 503 encoder drawing 79-80 of 100 items under least_request. The maintainers confirmed the root cause, folded it into an existing prefill issue and closed both as not planned."
+concepts:
+  - "Failure feedback in load balancing"
+  - "Fail-fast pods and least-request routing"
+  - "Reproducing with a fake transport"
+  - "Scoping a report to what was measured"
+  - "Checking for an existing root cause"
+---
+
+## Context: an encode stage in front of prefill
+
+[AIBrix](https://github.com/vllm-project/aibrix) is a control plane for serving LLMs on Kubernetes. Its gateway can split a multimodal request across separate pods: encoder pods turn images into embeddings, then prefill and decode pods run the model. The encode stage lives in `pkg/plugins/gateway/algorithms/pd/encode/`. `stage.go` finds the encoders, and the `Executor` in `encode.go` picks one per media item, using either `round_robin` or `least_request` (set by `AIBRIX_ENCODE_SELECTION_POLICY`).
+
+I was reviewing the umbrella RFC for this work, [#2962](https://github.com/vllm-project/aibrix/issues/2962). Most of its scope was already merged and the open follow-ups were claimed, so there was nothing there for me to fix. One gap stood out though: when an encode fails, the gateway only logs it and vLLM re-encodes the item on the target pod (the `EncodeMedia` doc comment in `stage.go` describes this), and I wanted to know what that costs when one encoder goes bad.
+
+## Symptom: the broken encoder keeps its share
+
+I wrote a repro test in the encode package against upstream main (`e14c0c5c`), using the package's own `encoderPod`, `encodeRequest` and `execute` helpers and a fake HTTP transport. There are three encoders and `encode-b` is broken: it either hangs until the request context ends, or returns 503 at once. Healthy encodes take 20 ms (50 ms in the steady-arrival rows), each request carries one image, and a 300 ms encode timeout stands in for the 30 s default.
+
+| Policy | encode-b | Load | Items sent to encode-b | Requests that waited the full timeout |
+|---|---|---|---|---|
+| round_robin | hangs | 30 sequential | 10/30 | 10 |
+| least_request | hangs | 30 sequential | 10/30 | 10 |
+| round_robin | 503 | 100, one every 5 ms | 33/100 | 0 |
+| least_request | 503 | 100, one every 5 ms | 79-80/100 (3 runs) | 0 |
+
+In the sequential runs `encode-b` was still getting items at the end, with the last failure at request 27 to 29 of 30. It never gets skipped.
+
+The last row is the surprising one. Under `least_request` a pod that fails fast releases its in-flight count right away, so it always looks like the least busy encoder and wins most of the picks.
+
+![The encode Executor sends media items to encode-a, encode-b and encode-c. encode-b hangs or returns 503, so the prefill pod re-encodes each of its items. With a 503 encoder, round_robin sent it 33 of 100 items and least_request sent it 79 to 80 of 100. Nothing tells the Executor to stop, because the blacklist ignores encode pods and the probe sweep does not probe them.](/images/aibrix-3795/failing-encoder.svg)
+
+## Root cause: encode pods have no failure signal
+
+`Executor.Execute` in `encode.go` only logs a failed encode and counts it in `gateway_pd_encode_request_total`. Nothing feeds the failure back into selection. The gateway's pod blacklist, which is where AIBrix normally stops routing to sick pods, ignores encode pods on purpose (`pkg/plugins/gateway/blacklist/pod_ignore.go`), and they are listed as "Not done" in #3470. The background probe sweep does not probe them either. So as long as the pod stays Ready, it keeps getting items.
+
+## Why it matters
+
+Output stays correct, because the prefill pod re-encodes any item whose encode failed. The cost is latency and wasted work. Every item that lands on the bad encoder pays for a failed round trip plus a full encode on the prefill pod. If the encoder hangs, the request also waits for the full encode timeout, which is `AIBRIX_PREFILL_REQUEST_TIMEOUT` (30 s by default), before prefill even starts.
+
+## What I proposed
+
+I filed [#3795](https://github.com/vllm-project/aibrix/issues/3795) with the table, the full repro test and the expected behavior: after a few failures in a row (transport error, timeout or 5xx, but never a client cancellation), skip that encoder for a while and retry it later, as long as another encoder in the roleset can take the item. If every encoder is out, keep today's behavior.
+
+For where the logic should live, I gave two options and asked which the maintainers preferred:
+
+- **Inside the encode `Executor`.** Track failures per executor and per gateway replica, the same way `least_request` already tracks in-flight counts. This avoids pulling encode pods back into the blacklist, which #3470 left out on purpose.
+- **Under #3390.** If that RFC is meant to be the shared place for ejecting pods on request-path failures, this case could be one of its motivations instead.
+
+I also noted in the report that the 503 case has the same shape as #3222, an open issue about prefill pods drawing traffic after failing. I offered to take it once accepted, starting with the repro as the regression test.
+
+## The maintainers' response
+
+A maintainer closed the issue as not planned the same day. Their reply confirmed the root cause and widened it: role pods (prefill, decode and encode) are excluded from the blacklist on purpose, and prefill and encode calls go through the gateway's own HTTP client, so the blacklist's consecutive-failure counter never sees those failures. This is the same root cause as #3222. They are not planning failure ejection for PD role pods for now, closed both issues, and said they can reopen if it comes up in production.
+
+They also pointed out that request-failure ejection exists for ordinary pods through `AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD`, and noted that it does not change the encoder case.
+
+So no code came out of this. The useful part is that the gap is now on record with numbers, tied to the prefill issue, and has a ready regression test if the project decides to handle it.
+
+## What the repro covers
+
+The repro is two Go tests, `TestReproEncoderNotEjected` (both policies, hang and 503, sequential and in waves of 6 concurrent requests) and `TestReproEncoderSteadyArrival` (100 requests arriving every 5 ms against a 503 encoder). I ran them in a scratch worktree on upstream main:
+
+```
+go test ./pkg/plugins/gateway/algorithms/pd/encode/ -run 'TestReproEncoder' -v -count=1
+```
+
+This is a unit-level result on macOS with a fake transport and a shortened timeout. I did not reproduce it on a cluster or with real vLLM encoders, and the report says so.
+
+## Core concepts this exercised
+
+- **A load balancer needs failure feedback.** Round-robin and least-request both assume a pod that answers is healthy. Without a failure signal, a broken pod stays in rotation as long as Kubernetes calls it Ready.
+- **Fail-fast pods attract traffic under least-request.** A pod that errors immediately has the fewest requests in flight, so least-request picks it more often, not less. Measuring both policies is what showed this.
+- **Reproduce with a fake transport.** Swapping the HTTP transport let me control exactly how one encoder failed and count where each item went, without a cluster or GPUs.
+- **Report what was measured, and no more.** The report gave exact numbers, named the shortened timeout, and said plainly that it was not reproduced on a cluster.
+- **Look for the shared root cause.** I linked the prefill issue in the report, and the maintainers confirmed both come from the same design choice. That made the closure a clear decision rather than a loose end.

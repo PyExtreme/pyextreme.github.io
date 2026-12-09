@@ -113,6 +113,13 @@ Three rounds of independent code review each found a test that could pass with b
 
 Not run yet: the end-to-end test `test_disaggregation_unified_memory_pp.py` (4 GPUs, Qwen3.5-0.8B, prefill pp2 + decode 1 against a non-PD reference, logprob parity). The PR is a draft until it runs on GPU. Transfer time with per-token ranges is unmeasured, and the new frame extends a REGISTER format that another open PR is moving to v1; the PR asks maintainers which should carry the field.
 
+## Follow-up: two gaps outside this PR
+
+Review of this PR turned up two problems that also hit a pp=1 prefill, so I filed them as separate issues with CPU repros on main.
+
+- [#56527](https://github.com/sgl-project/sglang/issues/56527): with unified memory and a decode at a different attention TP size, the worker takes `send_kvcache_slice`, which splits the single envelope region into `1 // 2 = 0` layers. No copy is issued, the send returns 0 and the request finishes with the decode KV never written. The existing `_validate_envelope_kv_layout` check only runs on the equal-TP path. Another contributor opened [#56578](https://github.com/sgl-project/sglang/pull/56578) for it, so I reviewed that PR (ran its test, confirmed it fails against main) instead of opening a second one.
+- [#56528](https://github.com/sgl-project/sglang/issues/56528): a prefill with `--mamba-ssm-dtype float16` and a decode on bfloat16 compute the same slot size, and REGISTER carries no dtype field, so registration passes and the decode reads fp16 bits as bf16. I claimed this one; the fix needs a new wire field.
+
 ## Core concepts this exercised
 
 - **Reading the real memory layout before designing.** The fix only works because entries are token-major. My first assumption was wrong, and checking the layout code changed the whole design from page copies to per-token spans.

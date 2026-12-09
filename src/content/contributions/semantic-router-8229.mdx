@@ -1,0 +1,152 @@
+---
+title: "Per-entrypoint session identity, so one vLLM Semantic Router gateway holds Claude Code and Codex sessions"
+description: "Added entrypoints[].protection.identity to vLLM Semantic Router, so a gateway whose global identity names Claude Code's headers still keys and holds Codex sessions and subagents on their own entrypoint."
+lede: "vLLM Semantic Router keeps an agent session on one model across turns, keyed on the session and agent headers the harness sends. Once an operator named Claude Code's headers globally, Codex requests on the same gateway got no key at all, so their sessions were never held. The fix had to reach six separate readers of that identity, and one of them runs before the Router knows which entrypoint a request is for."
+project: "vLLM Semantic Router"
+repository: "vllm-project/semantic-router"
+repositoryUrl: "https://github.com/vllm-project/semantic-router"
+issueNumber: "#6124"
+contributionType: "Feature"
+technicalArea: "LLM request routing / session protection"
+status: "PR Open"
+prMerged: false
+date: "2026-12-07"
+complexity: "Medium"
+impact: 8
+issueUrl: "https://github.com/vllm-project/semantic-router/issues/6124"
+prUrl: "https://github.com/vllm-project/semantic-router/pull/8229"
+stack:
+  - "Go"
+  - "Envoy ExtProc"
+  - "Python"
+  - "TypeScript"
+highlight: "Let each router entrypoint name its own session identity headers, checked live with Claude Code and Codex"
+shortSummary: "Once global.router.learning.protection.identity.headers names a header, IdentityHeaderNames returns only that header, so a Codex request on a gateway set up for Claude Code got no protection key. Added entrypoints[].protection.identity (unset inherits global, identity: {} reads the harness defaults, a block replaces global as a whole), a ProtectionFor/requestProtection helper, and switched six readers to it, each mutation-checked. A live run with real Claude Code and Codex CLI sessions through one locally built Router held both harnesses' sessions and subagents independently."
+concepts:
+  - "One helper for a per-request policy"
+  - "Mutation-checking every call site"
+  - "Documenting a limitation instead of a risky rework"
+  - "Validating config that would silently mean something else"
+  - "Testing against the real clients"
+---
+
+## Context: the second half of one gateway for several harnesses
+
+[vLLM Semantic Router](https://github.com/vllm-project/semantic-router) is an Envoy ExtProc router that picks a model backend for each LLM request. Clients reach it through **entrypoints**, public model names such as `vllm-sr/claude-code` or `vllm-sr/codex`.
+
+For agent harnesses it has **protection**: once a session starts on a model, later turns of that session (and of each subagent) stay on it instead of switching mid-task. Protection keys a session on headers. By default it reads every supported harness's own headers, for example Claude Code's `x-claude-code-session-id` and Codex's `session-id` and `thread-id`. An operator can instead name headers under `global.router.learning.protection.identity.headers`.
+
+[Issue #6124](https://github.com/vllm-project/semantic-router/issues/6124) asked for one gateway to serve several harnesses with their own settings. My [first PR for it](/open-source/semantic-router-6124/) made accepted translation losses per entrypoint. The maintainer then listed what was left: per-entrypoint protection identity, with the global setting as fallback, and a live check with real Claude Code and Codex CLI sessions through one Router. This write-up covers that follow-up, [PR #8229](https://github.com/vllm-project/semantic-router/pull/8229).
+
+## Symptom: Codex sessions get no key
+
+I reproduced it with a small extproc test. Global identity names Claude Code's session and agent headers, and the same router sees one request from each harness:
+
+```
+Claude Code request (x-claude-code-session-id=cc, x-claude-code-agent-id=sub): key ok, agent=sub
+codex: ok=false session="" agent=""
+```
+
+The Codex request gets no protection key, so its main session and its subagents keep no model. There was no entrypoint-level way to give Codex its own headers.
+
+![One Router with a global identity naming Claude Code's headers receives a Codex request with session-id and thread-id. Before, protection reads only the global headers and the request gets no key. After, requestProtection reads the vllm-sr/codex entrypoint's identity: {}, the request is keyed on Codex's headers and later turns are held.](/images/semantic-router-8229/entrypoint-identity.svg)
+
+## Root cause: naming a header turns the defaults off
+
+The harness defaults only apply while `identity.headers` is unset. Once any key is named, `IdentityHeaderNames` in `pkg/config/learning_config.go` returns only that header for it. So a gateway configured for one harness drops the other, and identity existed only on the global config.
+
+The identity was also read in many places, all straight from `r.Config.RouterLearning.Protection`: the selection hold (`protectionConfig`), the tool-loop ownership check (`session_selection_boundary.go`), the agent signal (`req_filter_classification.go`), the run budget (`spend_budget.go`), Replay records (`recorder.go`) and provider-failure observation (`router_learning_telemetry.go`).
+
+## Constraints
+
+- **Header phase.** `requestTraceRun` picks the trace a request joins in the header phase, before the body is read and so before the entrypoint is resolved. It cannot see an entrypoint override.
+- **Going back to defaults.** A Codex entrypoint on a Claude Code gateway needs a way to say "read the harness defaults again", not only "name these other headers".
+- **Compatibility.** A config with only the global identity must behave exactly as before, and protection keys must not change on upgrade.
+- **Same contract as part one.** Operators had just learned the unset / empty / replace rule for losses, so identity should follow it.
+
+## Design
+
+**Chosen: `entrypoints[].protection.identity`, whole block.** Unset inherits the global identity, `identity: {}` names no headers so protection reads the harness defaults, and a block replaces the global identity as a whole. Scope, tuning and the release header stay global. One config helper, `ProtectionFor`, and one request helper, `requestProtection(ctx)`, sit next to the `acceptedLosses` helper from part one, and all six readers go through them.
+
+I posted this as a design note on the issue with one question, whole block or per key, and said I lean to whole block. The PR says that part may change if the maintainer prefers per key.
+
+**Rejected: a per-key overlay.** A key the entrypoint leaves out would fall back to the global key, and there is no way back to the harness defaults for a key the global config names without inventing an empty-string sentinel, which the global config rejects. A Codex entrypoint would have to name `session-id` and `thread-id` itself and lose the other fallbacks.
+
+**Rejected: fall back to harness defaults when a configured header is absent.** That changes documented behavior and an existing test, changes keys on upgrade, and amounts to harness detection, which the issue lists as a non-goal.
+
+**Rejected: recomputing the trace run in the body phase.** It would split a request across two traces or move the server span. I kept the trace run on the global identity, fixed its comment, and documented the gap. Replay and run budgets do follow the entrypoint.
+
+**Rejected: adding the entrypoint to protection keys.** It would split sessions that reach one recipe through two entrypoints, and was not needed.
+
+A design review found one blocking issue: `vllm-sr connect` checks whether the Router reads the harness's identity headers, and it only looked at the global setting. With an entrypoint override it would have printed a false warning and advised rewriting the global identity, which would break Claude Code. I added `_own_identity` next to the existing `_own_losses` check so `connect` reads the connected entrypoint's identity and suggests that entrypoint's override.
+
+## The fix
+
+The config side is one reader:
+
+```go
+func (c *RouterConfig) ProtectionFor(entrypoint *EntrypointMapping) RouterLearningProtectionConfig {
+	if c == nil {
+		return RouterLearningProtectionConfig{}
+	}
+	cfg := c.RouterLearning.Protection
+	if entrypoint != nil && entrypoint.Protection != nil && entrypoint.Protection.Identity != nil {
+		cfg.Identity = *entrypoint.Protection.Identity
+	}
+	return cfg
+}
+```
+
+Each reader then changes by one line, for example the run budget:
+
+```diff
+-		session := harnessRunSession(ctx, r.Config.RouterLearning.Protection)
++		session := harnessRunSession(ctx, r.requestProtection(ctx))
+```
+
+`Identity` is a pointer so an empty `{}` stays apart from unset through cloning and canonical export. Validation refuses the override on `systemone` entrypoints, an empty header, or a header the release header also uses, and a bare `identity:` is refused at load with a message saying to omit it or write `identity: {}`, so it cannot silently mean "inherit". The operator config looks like this:
+
+```yaml
+entrypoints:
+  - model_names: [vllm-sr/claude-code]
+    recipe: agents
+    default: true
+  - model_names: [vllm-sr/codex]
+    recipe: agents
+    protection:
+      identity: {}
+```
+
+The field is carried through the generated schema, the DSL, the Python CLI's config model and validator, the dashboard, and the agent harness guide, which also spells out which identity review, memory, Looper hop and concrete-model calls take. In all, 45 files, +1024/-11.
+
+## Verification
+
+| Test | What it checks |
+|---|---|
+| `TestEntrypointProtectionIdentityHoldsBothHarnesses` | Claude Code and Codex main agents and subagents, interleaved over eight turns on two entrypoints, each keep their own hold |
+| `TestEntrypointProtectionIdentityKeysReplaySpendAndFailures` | Replay records, run budget and provider-failure observation use the entrypoint's identity |
+| `TestEntrypointProtectionIdentityBindsTheToolLoopOwner` | The tool-loop ownership check |
+| `TestEntrypointProtectionIdentityNamesTheAgentSignalsSubagent` | The agent signal, through `processRequestBody` |
+| `TestEntrypointProtectionIdentityIsChecked`, `...ChecksPinnedSessionHeaders` | Validation errors, including the release header clash |
+| `TestEntrypointProtectionRoundTrip`, `TestEntrypointProtectionRejectsUnknownFields` | DSL round trip of unset, `{}` and a block |
+
+The repro failed on unchanged main (`codex: ok=false`). For the six switched readers, I reverted each one in turn and its test failed. An independent code review took two rounds. The first found a helper placed so that it split another function from its comment, and I also took its suggestions to add a mutation-checked test for the release clash error and make the DSL reject unknown fields. The second approved.
+
+Ran locally on macOS with Go 1.25: `go test` on `pkg/config`, `pkg/configschema`, `pkg/dsl/...` and `pkg/extproc`, `-race` on the new extproc tests, pytest for `test_connect_command.py` and `test_recipe_validation.py`, vitest for the dashboard fold, `make check CI_STATIC_ONLY=true`, golangci-lint, the schema, generated-contract and docs checks, `build-e2e` and `test-e2e-unit`. Four tests failed that also fail on clean main on my machine, such as `TestFallbackHTTPDispatchTrustsTheBackendCA/system_roots`. I added a P0 E2E case, `agent-session-entrypoint-identity`, to the masking profile; the kind cluster run is left to CI.
+
+**Live check.** The issue asked for real sessions, so I built a Router image from the branch and ran Claude Code 2.1.311 and Codex CLI 0.174.0 through it at the same time, both headless, on Claude Sonnet and Haiku. Global identity named Claude Code's headers, and `vllm-sr/codex` set `identity: {}`. Two keyword decisions preferred the two models in opposite order, so a held turn shows up as the model not changing.
+
+- Codex's root thread was keyed on `session-id` and `thread-id` through the entrypoint. It started on Haiku, and its next 9 calls proposed Sonnet and all stayed on Haiku (`hold_current`). Its `spawn_agent` child got its own key and ran on Sonnet.
+- Claude Code's main agent was keyed on `x-claude-code-session-id` from the global identity, started on Haiku and was held there when a later turn proposed Sonnet. Its Task subagent got its own key.
+- The same deferred-tool request, with only the model changed, got 200 on `vllm-sr/claude-code` and 400 on `vllm-sr/codex`, which also confirms part one end to end.
+- `vllm-sr connect codex` gave no false identity warning for the Codex entrypoint.
+
+I posted these results on the PR. Side findings, both outside this PR: Claude Code sends a `tool_removal` content block on `-p --resume` that the Router refuses, and Codex with several MCP servers sends more than 256 tools and hits `tools_limit`.
+
+## Core concepts this exercised
+
+- **One helper for a per-request policy.** Six readers each pulled the identity from global config. Routing them all through `requestProtection(ctx)` means the override cannot apply in one place and be missed in another.
+- **Mutation-checking every call site.** Reverting each switched reader and watching its own test fail is what shows the tests cover all six, not just the main path.
+- **Documenting a limitation instead of a risky rework.** The header-phase trace run cannot see the entrypoint. Keeping it global and saying so was safer than splitting traces.
+- **Validating config that would silently mean something else.** A bare `identity:` and a release header clash are refused at load, so a typo never turns into "inherit global" or a broken key.
+- **Testing against the real clients.** Unit tests stubbed the headers. Running real Claude Code and Codex CLI sessions confirmed the headers they actually send are the ones the defaults read, and surfaced two unrelated bugs.
