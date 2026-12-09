@@ -1,0 +1,144 @@
+---
+title: "Failing over between pools in Dynamo's Global Frontend"
+description: "Adding per-request failover to NVIDIA Dynamo's Global Frontend, so a refused connection, a 503 or an overload answer from one pool sends the request to another pool that serves the same model instead of back to the client."
+lede: "Dynamo's Global Frontend spreads requests across several independent deployments of a model, but it picked one pool, sent once and returned whatever came back. One overloaded pool failed requests that a healthy pool next to it could have served. Retrying sounds simple until it has to keep session pins, round-robin fairness and in-flight counts correct on two selection paths."
+project: "NVIDIA Dynamo"
+repository: "ai-dynamo/dynamo"
+repositoryUrl: "https://github.com/ai-dynamo/dynamo"
+issueNumber: "#18073"
+contributionType: "Reliability feature"
+technicalArea: "LLM request routing / multi-pool failover"
+status: "Merged"
+prMerged: true
+date: "2026-11-07"
+complexity: "Hard"
+impact: 11
+issueUrl: "https://github.com/ai-dynamo/dynamo/issues/18073"
+prUrl: "https://github.com/ai-dynamo/dynamo/pull/18371"
+stack:
+  - "Rust"
+  - "axum"
+  - "reqwest"
+  - "Prometheus"
+shortSummary: "Added bounded per-request failover to Dynamo's Global Frontend: connect failures, 503s and overload answers move the request to another pool, without moving session pins, skewing round robin or leaking in-flight counts."
+concepts:
+  - "Retry and failover semantics"
+  - "Load balancing fairness"
+  - "Session affinity"
+  - "Idempotency and duplicate work"
+  - "Test-first development"
+  - "Mutation testing"
+---
+
+## Context
+
+[NVIDIA Dynamo](https://github.com/ai-dynamo/dynamo) serves LLMs across GPU clusters. Its **Global Frontend** sits above several independent Dynamo deployments, called *pools*, which can be in different clusters or regions. For each request it picks a pool that serves the model, using round robin, least in-flight, or session affinity, and proxies the request to that pool's own frontend.
+
+A maintainer opened [issue #18073](https://github.com/ai-dynamo/dynamo/issues/18073) with a precise spec for failover between pools. I claimed it, built it to that spec, and it merged as [PR #18371](https://github.com/ai-dynamo/dynamo/pull/18371): about 1,000 lines across the Global Frontend and the Global Router, most of them tests.
+
+## Symptom
+
+If the chosen pool refused the connection, the client got the Global Frontend's 503. If the pool answered 503 or its overload status (529 by default), that went straight back to the client. In both cases a second pool serving the same model sat idle. The README even listed it as a limitation: *"There is no automatic forwarding retry."*
+
+I reproduced both cases with a test that set up two pools, with round robin starting at `blue`:
+
+```text
+overloaded first pool -> client got 529 <unknown status code>
+refused first pool    -> client got 503 Service Unavailable
+```
+
+![Before the fix, pool blue answers 529 or refuses the connection and the client gets that failure while pool green is never tried. After the fix, the Global Frontend releases blue, removes it from the candidates, selects again and the client gets green's answer](/images/dynamo-18073/pool-failover.svg)
+
+## Root cause
+
+In `lib/global-frontend/src/proxy.rs`, `forward()` selected a pool once, sent once, and turned a send error into a 503 or passed any status through unchanged. There was no loop and no idea of a status that means "try elsewhere".
+
+## Constraints
+
+The spec fixed the behavior. Fail over when a pool gives no response headers (refused, connect timeout, or reset after the request was sent, with duplicate work accepted), or answers 503 or the overload status before any body. Pass every other status through, 429 included. Never try a pool twice, cap retries with a flag that defaults to one, and let the last attempt return what it got. On top of that, several things in the existing code made a naive retry loop wrong:
+
+- **Session pins.** `AffinitySelector::select` binds the session to whatever it picks. Re-selecting with the session still attached would quietly move the pin to the fallback pool, which the spec forbids.
+- **In-flight counts.** The in-flight guard lives for the whole response. If the failed pool's count isn't released before re-selecting, least-in-flight sees a busy pool that is doing nothing.
+- **Round-robin fairness.** A retry that takes round robin's next turn means that with two pools, the failing pool gets *every* first attempt.
+- **The request body.** It used to be handed to the first send and dropped. Failover means holding it until an attempt gets headers, without copying it.
+- **Two selection paths.** A newer router core path (`--use-selection-core`) was landing in parallel and touched the same files.
+
+## Design
+
+| Option | Decision |
+| --- | --- |
+| **Loop in `forward()`**: after a failure, release in-flight, drop the pool from the candidates, re-select with the session cleared | **Chosen.** Reuses the existing selectors, keeps the change inside the Global Frontend and Router, and `--max-failovers 0` is exactly the old behavior |
+| Add a failover flag to `RoutingRequest` so the affinity selector skips binding | Rejected at first: more API surface, and it would have pre-empted the maintainer's planned work on pins in the core path |
+| Have the selector rank all candidates once and walk the ranking | Rejected: contradicts the agreed "narrow and re-select" approach and doesn't fit the core path |
+| Read `DYN_HTTP_OVERLOAD_STATUS_CODE` inside the Global Frontend | Replaced in review by an explicit `--overload-status-code` flag, restricted to 400-599 |
+
+## The fix
+
+The core of `forward()` (lightly trimmed):
+
+```rust
+let (pool, upstream, in_flight) = loop {
+    // A retry selects without the session, so the pin doesn't move,
+    // and as a retry, so it doesn't take round robin's turn.
+    let request = match failed {
+        None => request,
+        Some(_) => request.with_session(None).with_retry(true),
+    };
+    let Some((target, in_flight)) = select(&request, &candidates).await else {
+        // No other pool: pass through the previous failure, or 503.
+    };
+    let last = failovers == proxy.failover.max || no_other_pool_left;
+    let (headers, body) = if last { take(..) } else { (headers.clone(), body.clone()) };
+
+    match send(target, headers, body).await {
+        Ok(resp) => match failover_reason(resp.status(), proxy.failover.overload) {
+            Some(reason) if !last => failed = Some(Failed::Answered(pool, resp, reason)),
+            _ => break (pool, resp, in_flight),
+        },
+        Err(e) if last => return error(SERVICE_UNAVAILABLE, msg(e)),
+        Err(e) => failed = Some(Failed::NoResponse(msg(e))),
+    }
+    drop(in_flight);                           // release before re-selecting
+    candidates.retain(|c| c.id != pool.id);    // never the same pool twice
+};
+```
+
+What shipped:
+
+- **Failover loop** with `--max-failovers` (default 1, 0 turns it off). The body is a buffered `Bytes`, so earlier attempts share it by refcount and the last attempt takes ownership, freeing it once written.
+- **`--overload-status-code`** (default 529, 400-599). I first allowed any status, and a code review pointed out that 200 would make every success fail over and duplicate generation, so I narrowed it.
+- **Round-robin fairness.** I added `RoutingRequest::retry` and `Cursors::peek` in the Global Router, so a retry reads round robin's cursor without advancing it. The test showed the skew before the change: the failing pool got 4 first attempts out of 4 instead of 2.
+- **Both selection paths.** When the router core path landed upstream, I rebased onto it and added failover there by narrowing the core's allowed workers to the pools not tried yet.
+- **Following the crate split.** Before merge, main split `dynamo-llm` into smaller crates and moved the Global Frontend to `lib/global/frontend`. I rebased onto that layout, moving the overload error type to the new `dynamo-error` crate, with no change in behavior.
+- **Metric** `dynamo_global_frontend_failovers_total{reason}` with `no_response`, `unavailable` and `overloaded`, all created at zero on startup, plus a metrics catalog entry and a README Failover section that documents the remaining limitation (the core path still takes a round-robin turn on retry).
+
+A maintainer review raised five points: round-robin skew, the default retry count, the overload flag, an awkward error type, and duplicate tests. I fixed four and kept the default of one retry after discussing it. The PR was approved with no further changes.
+
+## Verification
+
+I wrote the tests first and showed them failing on main (503 or 529 where the test expected 200). The new tests in `tests/forwarding.rs` use small axum stub pools that answer 503 or 529, and a raw TCP listener that reads the request and hangs up for the reset case.
+
+| Test | What it checks |
+| --- | --- |
+| `fails_over_from_an_unavailable_or_overloaded_pool` | 503 and 529 move to the healthy pool |
+| `fails_over_when_the_pool_does_not_answer` | Refused and reset-before-headers both fail over |
+| `the_last_attempt_passes_through_what_it_got` | The pool's own 503/529 body, or the Global Frontend's 503 when the last send failed |
+| `failover_tries_each_pool_once_up_to_the_limit` | No pool twice, with limits of 5, 1 and 0 |
+| `other_statuses_pass_through_without_failing_over` | 429, 500 and 502 pass through with a healthy second pool |
+| `a_failover_releases_the_first_pool_and_resends_the_request` | In-flight released before re-selecting, same body resent, nothing left in flight |
+| `a_failover_does_not_move_the_session_pin` | The affinity pin stays on the original pool |
+| `a_failover_does_not_take_a_round_robin_turn` | A failing pool keeps its normal share of first attempts |
+| `fails_over_through_the_core` | Same behavior on `--use-selection-core` |
+| `the_configured_overload_status_fails_over` | 429 fails over when configured as overload, and 529 then passes through |
+
+I also ran mutation checks by hand. Keeping the session on the retry broke the pin and resend tests. Skipping the in-flight release broke the resend test. Dropping the retry marker broke the round-robin test. Hard-coding the default overload status broke the configured-overload test. Turning off failover on the core path broke the core test.
+
+Locally on macOS I ran `cargo test` for the Global Frontend, the Global Router and the DynamoDB affinity store crates, clippy with `-D warnings`, `cargo fmt --check`, pre-commit and the docs lint. Upstream CI ran the full suite before merge. I don't have a GPU, so I haven't tried this against a real overloaded Dynamo pool. The stub pools test the proxy's behavior, not a live deployment.
+
+## Core concepts this exercised
+
+- **Retry semantics are a contract.** Which failures to retry, when a response becomes the client's, and what the last attempt returns all had to be explicit and tested. Otherwise failover just hides errors or duplicates work.
+- **Retries interact with every other piece of routing state.** Session pins, in-flight counts and round-robin cursors each needed a deliberate rule for retries, and each rule has a test that fails without it.
+- **Validating configuration that can amplify load.** Limiting the overload status to 4xx/5xx prevents a typo from turning every success into duplicate generation.
+- **Testing the tests.** Mutation checks showed that each guard in the loop is actually covered, not just exercised.
+- **Landing a change in a fast-moving codebase.** The PR went through a rebase onto the new selection core, a maintainer review round and a crate-layout split before merging, with behavior and tests unchanged at each step.
