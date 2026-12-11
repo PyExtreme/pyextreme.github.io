@@ -1,0 +1,174 @@
+---
+// Real Ouro-1.4B generations, each token tagged with the fewest loops (of 4) whose prediction already
+// matched the full model. "Rounds" replays greedy self-speculative decoding (1-loop draft, k=4) on those depths.
+import samples from '../../data/blog/looped-token-depth.json';
+
+type Tok = [string, number];
+const K = 4;
+const domains = [
+	{ id: 'math', label: 'Math', dist: [89.5, 6.2, 2.5, 1.8] },
+	{ id: 'code', label: 'Code', dist: [91.4, 5.1, 2.0, 1.5] },
+	{ id: 'sql', label: 'SQL', dist: [85.5, 9.1, 3.4, 2.1] },
+	{ id: 'prose', label: 'Prose', dist: [80.8, 11.1, 5.1, 3.0] },
+] as const;
+
+function annotate(toks: Tok[]) {
+	const out: { t: string; d: number; role: 'acc' | 'fix' | 'bonus'; round: number }[] = [];
+	let i = 0;
+	let round = 0;
+	while (i < toks.length) {
+		let a = 0;
+		while (a < K && i + a < toks.length && toks[i + a][1] === 1) a++;
+		for (let j = 0; j < a; j++) out.push({ t: toks[i + j][0], d: toks[i + j][1], role: 'acc', round });
+		if (i + a < toks.length) out.push({ t: toks[i + a][0], d: toks[i + a][1], role: a < K ? 'fix' : 'bonus', round });
+		i += a + 1;
+		round++;
+	}
+	return { toks: out, rounds: round };
+}
+
+const views = domains.map((dom) => {
+	const parts = (samples as Record<string, Tok[][]>)[dom.id].map(annotate);
+	const n = parts.reduce((s, p) => s + p.toks.length, 0);
+	const rounds = parts.reduce((s, p) => s + p.rounds, 0);
+	const shallow = parts.reduce((s, p) => s + p.toks.filter((x) => x.d === 1).length, 0);
+	return { ...dom, parts, n, rounds, shallow };
+});
+---
+
+<figure class="ltd theme-light" data-token-depth data-view="depth">
+	<figcaption class="ltd-head">
+		<span class="ltd-eyebrow">Interactive · real Ouro-1.4B output</span>
+		<div class="ltd-controls">
+			<div class="ltd-seg" role="group" aria-label="Domain">
+				{views.map((v, i) => <button type="button" data-domain={v.id} aria-pressed={i === 0 ? 'true' : 'false'}>{v.label}</button>)}
+			</div>
+			<div class="ltd-seg" role="group" aria-label="View">
+				<button type="button" data-set-view="depth" aria-pressed="true">Depth needed</button>
+				<button type="button" data-set-view="rounds" aria-pressed="false">Self-spec rounds</button>
+			</div>
+		</div>
+	</figcaption>
+
+	<div class="ltd-legend ltd-only-depth">
+		<span><i class="d1"></i>1 loop is enough</span>
+		<span><i class="d2"></i>needs 2</span>
+		<span><i class="d3"></i>needs 3</span>
+		<span><i class="d4"></i>needs all 4</span>
+	</div>
+	<div class="ltd-legend ltd-only-rounds">
+		<span><i class="acc"></i>draft accepted (1 loop)</span>
+		<span><i class="fix"></i>draft rejected, full model's token used</span>
+		<span><i class="bonus"></i>all 4 accepted, free extra token</span>
+	</div>
+
+	{views.map((v, i) => (
+		<div class="ltd-panel" data-panel={v.id} hidden={i !== 0}>
+			{v.parts.map((p) => (
+				<div class="ltd-text">{p.toks.map((x) => <span class={`tk d${x.d} ${x.role} r${x.round % 2}`} title={`needs ${x.d} loop${x.d > 1 ? 's' : ''}`}>{x.t}</span>)}</div>
+			))}
+			<dl class="ltd-stats">
+				<div><dt>Tokens shown</dt><dd>{v.n}</dd></div>
+				<div><dt>Settled at 1 loop</dt><dd>{Math.round((100 * v.shallow) / v.n)}%</dd></div>
+				<div class="ltd-only-rounds"><dt>Full-depth passes</dt><dd>{v.rounds} <span>instead of {v.n}</span></dd></div>
+				<div class="ltd-only-rounds"><dt>Tokens per pass</dt><dd>{(v.n / v.rounds).toFixed(2)}</dd></div>
+				<div class="ltd-only-depth"><dt>Across all {v.label.toLowerCase()} tokens</dt><dd class="ltd-bar">{v.dist.map((p, j) => <i class={`d${j + 1}`} style={`width:${p}%`} title={`${p}% need ${j + 1}`}></i>)}</dd></div>
+			</dl>
+		</div>
+	))}
+
+	<p class="ltd-note ltd-only-depth">Hover a token to see its depth. Colours come from the measured run: for each token, the fewest loops whose top prediction already equals the 4-loop prediction and stays equal.</p>
+	<p class="ltd-note ltd-only-rounds">Each shaded group is one round: up to 4 tokens drafted with 1 loop, then one full 4-loop pass that checks them all and adds one token of its own. Simplification: a token that needed more than 1 loop is counted as a rejected draft. Occasionally the 1-loop guess matches anyway, so a real decoder does slightly better than this.</p>
+</figure>
+
+<style is:global>
+	.ltd {
+		--d1: #d7f5dd;
+		--d2: #fff1a8;
+		--d3: #ffd29b;
+		--d4: #ff9e9e;
+		--ok: #1b7a50;
+		--bad: #bc3126;
+		margin: 2.4em 0;
+		padding: 20px 20px 16px;
+		border: 1px solid var(--line);
+		border-radius: 8px;
+		background: #fff;
+		color: var(--ink);
+		font-size: 15px;
+		line-height: 1.5;
+	}
+	.ltd-head { display: grid; gap: 12px; margin-bottom: 14px; }
+	.ltd-eyebrow { font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.ltd-controls { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+	.ltd-seg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--line-strong); border-radius: 8px; overflow: hidden; }
+	.ltd-seg button { font: 500 12px/1.2 var(--font-mono); border: 0; border-right: 1px solid var(--line-strong); background: transparent; color: var(--ink-soft); padding: 8px 12px; cursor: pointer; }
+	.ltd-seg button:last-child { border-right: 0; }
+	.ltd-seg button[aria-pressed='true'] { background: var(--ink); color: var(--paper); }
+
+	.ltd-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-bottom: 12px; font-size: 12.5px; color: var(--muted); }
+	.ltd-legend span { display: inline-flex; align-items: center; gap: 6px; }
+	.ltd-legend i { display: inline-block; width: 16px; height: 12px; border-radius: 3px; }
+	.ltd-legend i.d1 { background: var(--d1); }
+	.ltd-legend i.d2 { background: var(--d2); }
+	.ltd-legend i.d3 { background: var(--d3); }
+	.ltd-legend i.d4 { background: var(--d4); }
+	.ltd-legend i.acc { background: #dfe5ea; }
+	.ltd-legend i.fix { box-shadow: inset 0 -3px 0 var(--bad); background: #fbe4e2; }
+	.ltd-legend i.bonus { box-shadow: inset 0 -3px 0 var(--ok); background: #e0f2e9; }
+
+	.ltd-text { margin: 0 0 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 6px; font: 400 13px/1.85 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+	.ltd .tk { border-radius: 2px; transition: background-color 0.2s, box-shadow 0.2s; }
+	[data-view='depth'] .tk.d1 { background: var(--d1); }
+	[data-view='depth'] .tk.d2 { background: var(--d2); }
+	[data-view='depth'] .tk.d3 { background: var(--d3); }
+	[data-view='depth'] .tk.d4 { background: var(--d4); }
+	[data-view='rounds'] .tk.r0 { background: #dfe5ea; }
+	[data-view='rounds'] .tk.r1 { background: transparent; }
+	[data-view='rounds'] .tk.fix { background: #fbe4e2; box-shadow: inset 0 -3px 0 var(--bad); }
+	[data-view='rounds'] .tk.bonus { background: #e0f2e9; box-shadow: inset 0 -3px 0 var(--ok); }
+
+	[data-view='depth'] .ltd-only-rounds, [data-view='rounds'] .ltd-only-depth { display: none; }
+
+	.ltd-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px 20px; margin: 14px 0 6px; }
+	.ltd-stats dt { margin-bottom: 4px; color: var(--muted); font: 500 10.5px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; }
+	.ltd-stats dd { margin: 0; font: 600 20px/1.2 var(--font-sans); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+	.ltd-stats dd span { color: var(--muted); font-size: 13px; font-weight: 500; letter-spacing: 0; }
+	.ltd-stats div:has(.ltd-bar) { grid-column: span 2; }
+	.ltd-bar { display: flex; height: 14px; margin-top: 6px !important; border-radius: 4px; overflow: hidden; }
+	.ltd-bar i { display: block; height: 100%; }
+	.ltd-bar i.d1 { background: var(--d1); }
+	.ltd-bar i.d2 { background: var(--d2); }
+	.ltd-bar i.d3 { background: var(--d3); }
+	.ltd-bar i.d4 { background: var(--d4); }
+	.ltd-note { margin: 10px 0 0; color: var(--muted); font-size: 13px; line-height: 1.55; }
+
+	@media (max-width: 640px) {
+		.ltd { padding: 14px 12px 12px; }
+		.ltd-text { font-size: 12px; padding: 10px; }
+		.ltd-stats div:has(.ltd-bar) { grid-column: 1 / -1; }
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.ltd .tk { transition: none; }
+	}
+</style>
+
+<script>
+	for (const fig of document.querySelectorAll<HTMLElement>('[data-token-depth]')) {
+		const press = (buttons: NodeListOf<HTMLButtonElement>, on: HTMLButtonElement) => buttons.forEach((b) => b.setAttribute('aria-pressed', String(b === on)));
+		const domainButtons = fig.querySelectorAll<HTMLButtonElement>('[data-domain]');
+		const viewButtons = fig.querySelectorAll<HTMLButtonElement>('[data-set-view]');
+		domainButtons.forEach((btn) =>
+			btn.addEventListener('click', () => {
+				press(domainButtons, btn);
+				fig.querySelectorAll<HTMLElement>('[data-panel]').forEach((p) => (p.hidden = p.dataset.panel !== btn.dataset.domain));
+			}),
+		);
+		viewButtons.forEach((btn) =>
+			btn.addEventListener('click', () => {
+				press(viewButtons, btn);
+				fig.dataset.view = btn.dataset.setView;
+			}),
+		);
+	}
+</script>

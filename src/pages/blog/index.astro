@@ -1,0 +1,31 @@
+---
+import { getCollection } from 'astro:content';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import PageHeader from '../../components/PageHeader.astro';
+import PostCard from '../../components/PostCard.astro';
+
+const posts = (await getCollection('blog', ({ data }) => !data.draft)).sort((a, b) => b.data.date.localeCompare(a.data.date));
+---
+
+<BaseLayout title="Blog" description="Hands-on experiments with AI systems, written up to teach: the idea, what I predicted, what actually happened, and what I would tell someone trying it next.">
+	<main id="main" class="listing-page">
+		<PageHeader eyebrow="Blog" title="Experiments and learnings">
+			<p>I learn by building the thing and measuring it. Each post walks through one experiment from the ground up: the concept in plain terms, what I expected, what the numbers said, and the mistakes worth skipping if you try it yourself.</p>
+		</PageHeader>
+		<div class="post-list">
+			{posts.map((post) => (
+				<PostCard
+					title={post.data.title}
+					description={post.data.description}
+					href={`/blog/${post.id}/`}
+					date={post.data.date}
+					tags={post.data.tags}
+				/>
+			))}
+		</div>
+	</main>
+</BaseLayout>
+
+<style>
+	.post-list { border-top: 1px solid var(--line); }
+</style>

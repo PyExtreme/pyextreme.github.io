@@ -3,6 +3,7 @@ import { getCollection } from 'astro:content';
 import BaseLayout from '../layouts/BaseLayout.astro';
 import ProjectCard from '../components/ProjectCard.astro';
 import ContributionCard from '../components/ContributionCard.astro';
+import PostCard from '../components/PostCard.astro';
 import StatStrip from '../components/StatStrip.astro';
 import ContactPanel from '../components/ContactPanel.astro';
 import { site, keepIdentifiers } from '../data/site';
@@ -10,6 +11,7 @@ import { byScore } from '../data/contribution-score';
 
 const projects = (await getCollection('projects', ({ data }) => !data.draft && data.listed)).sort((a, b) => a.data.order - b.data.order);
 const contributions = (await getCollection('contributions', ({ data }) => !data.draft)).sort(byScore);
+const posts = (await getCollection('blog', ({ data }) => !data.draft)).sort((a, b) => b.data.date.localeCompare(a.data.date));
 const merged = contributions.filter((c) => c.data.prMerged || c.data.status === 'Upstream Recognised').length;
 const repositories = new Set(contributions.map((c) => c.data.repository)).size;
 const stats = [
@@ -130,10 +132,27 @@ const areas = [
 			</div>
 		</section>
 
+		{posts.length > 0 && (
+			<section class="section-block" aria-labelledby="blog-title">
+				<div class="section-heading">
+					<div>
+						<p class="eyebrow">03 / Blog</p>
+						<h2 id="blog-title" class="display-2">Experiments and learnings</h2>
+					</div>
+					<a class="section-link" href="/blog/">All posts →</a>
+				</div>
+				<div class="contribution-list">
+					{posts.slice(0, 3).map((post) => (
+						<PostCard title={post.data.title} description={post.data.description} href={`/blog/${post.id}/`} date={post.data.date} tags={post.data.tags.slice(0, 3)} />
+					))}
+				</div>
+			</section>
+		)}
+
 		<section class="section-block" aria-labelledby="areas-title">
 			<div class="section-heading">
 				<div>
-					<p class="eyebrow">03 / Technical areas</p>
+					<p class="eyebrow">{posts.length > 0 ? '04' : '03'} / Technical areas</p>
 					<h2 id="areas-title" class="display-2">Across the stack</h2>
 				</div>
 			</div>

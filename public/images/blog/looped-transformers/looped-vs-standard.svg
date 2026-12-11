@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 400" width="820" height="400" role="img" aria-labelledby="t1">
+<title id="t1">A standard transformer with eight unique layers next to a looped transformer with four unique layers whose two-layer core runs r times, and a chart showing that decode speed follows layer passes, not stored weights</title>
+<defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#5c6561"/></marker></defs>
+<rect x="0.5" y="0.5" width="819" height="399" rx="10" fill="#ffffff" stroke="#d9dfdc" />
+<text x="150" y="36" font-size="15" fill="#17211f" text-anchor="middle" font-weight="700" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >Standard transformer</text>
+<text x="150" y="54" font-size="12" fill="#5c6561" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >8 unique layers, each used once</text>
+<text x="150" y="80" font-size="11" fill="#5c6561" text-anchor="middle" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >tokens in</text>
+<line x1="150" y1="85" x2="150" y2="95" stroke="#5c6561" stroke-width="1.5" marker-end="url(#ah)"/>
+<rect x="60" y="98" width="180" height="24" rx="6" fill="#eef2f7" stroke="#b9c6d8" />
+<text x="150" y="114" font-size="12" fill="#17211f" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >layer 1</text>
+<rect x="60" y="128" width="180" height="24" rx="6" fill="#e8eef6" stroke="#b9c6d8" />
+<text x="150" y="144" font-size="12" fill="#17211f" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >layer 2</text>
+<rect x="60" y="158" width="180" height="24" rx="6" fill="#e3eaf4" stroke="#b9c6d8" />
+<text x="150" y="174" font-size="12" fill="#17211f" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >layer 3</text>
+<rect x="60" y="188" width="180" height="24" rx="6" fill="#dde6f2" stroke="#b9c6d8" />
+<text x="150" y="204" font-size="12" fill="#17211f" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >layer 4</text>
+<rect x="60" y="218" width="180" height="24" rx="6" fill="#d8e2f0" stroke="#b9c6d8" />
+<text x="150" y="234" font-size="12" fill="#17211f" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >layer 5</text>
+<rect x="60" y="248" width="180" height="24" rx="6" fill="#d3deee" stroke="#b9c6d8" />
+<text x="150" y="264" font-size="12" fill="#17211f" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >layer 6</text>
+<rect x="60" y="278" width="180" height="24" rx="6" fill="#cddaec" stroke="#b9c6d8" />
+<text x="150" y="294" font-size="12" fill="#17211f" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >layer 7</text>
+<rect x="60" y="308" width="180" height="24" rx="6" fill="#c8d6ea" stroke="#b9c6d8" />
+<text x="150" y="324" font-size="12" fill="#17211f" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >layer 8</text>
+<line x1="150" y1="340" x2="150" y2="352" stroke="#5c6561" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="150" y="368" font-size="11" fill="#5c6561" text-anchor="middle" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >next-token prediction</text>
+<text x="420" y="36" font-size="15" fill="#17211f" text-anchor="middle" font-weight="700" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >Looped transformer</text>
+<text x="420" y="54" font-size="12" fill="#5c6561" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >4 unique layers, the core runs r times</text>
+<text x="420" y="80" font-size="11" fill="#5c6561" text-anchor="middle" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >tokens in</text>
+<line x1="420" y1="85" x2="420" y2="95" stroke="#5c6561" stroke-width="1.5" marker-end="url(#ah)"/>
+<rect x="330" y="98" width="180" height="24" rx="6" fill="#eef2f7" stroke="#b9c6d8" />
+<text x="420" y="114" font-size="12" fill="#17211f" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >prelude · 1 layer</text>
+<line x1="420" y1="124" x2="420" y2="140" stroke="#5c6561" stroke-width="1.5" marker-end="url(#ah)"/>
+<rect x="310" y="144" width="220" height="112" rx="8" fill="#f7fbe8" stroke="#8fae1c" stroke-dasharray="5 4"/>
+<rect x="330" y="158" width="180" height="24" rx="6" fill="#e9f3c4" stroke="#a9c24a" />
+<text x="420" y="174" font-size="12" fill="#17211f" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >core layer A</text>
+<rect x="330" y="190" width="180" height="24" rx="6" fill="#e9f3c4" stroke="#a9c24a" />
+<text x="420" y="206" font-size="12" fill="#17211f" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >core layer B</text>
+<text x="420" y="238" font-size="11" fill="#5d7313" text-anchor="middle" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >same weights every loop</text>
+<path d="M532 236 C 580 236, 580 160, 536 160" fill="none" stroke="#8fae1c" stroke-width="1.8" marker-end="url(#ah2)"/>
+<defs><marker id="ah2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8fae1c"/></marker></defs>
+<text x="570" y="202" font-size="15" fill="#5d7313" text-anchor="start" font-weight="700" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >× r</text>
+<line x1="420" y1="258" x2="420" y2="272" stroke="#5c6561" stroke-width="1.5" marker-end="url(#ah)"/>
+<rect x="330" y="276" width="180" height="24" rx="6" fill="#eef2f7" stroke="#b9c6d8" />
+<text x="420" y="292" font-size="12" fill="#17211f" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >coda · 1 layer</text>
+<line x1="420" y1="302" x2="420" y2="314" stroke="#5c6561" stroke-width="1.5" marker-end="url(#ah)"/>
+<text x="420" y="330" font-size="11" fill="#5c6561" text-anchor="middle" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >next-token prediction</text>
+<text x="420" y="362" font-size="12" fill="#3f4946" text-anchor="middle" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >layer passes = 2 + 2r</text>
+<text x="420" y="380" font-size="11" fill="#5c6561" text-anchor="middle" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >r = 1 → 4 · r = 3 → 8 · r = 8 → 18</text>
+<text x="715" y="36" font-size="15" fill="#17211f" text-anchor="middle" font-weight="700" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >Depth is a dial</text>
+<text x="715" y="54" font-size="12" fill="#5c6561" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >measured on the 4M-param models</text>
+<text x="610" y="86" font-size="11.5" fill="#17211f" text-anchor="start" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >looped, 1 loop</text>
+<text x="800" y="86" font-size="11" fill="#5c6561" text-anchor="end" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >646 tok/s</text>
+<rect x="610" y="92" width="68" height="12" rx="3" fill="#cfe58a" stroke="#a9c24a" />
+<text x="684" y="102" font-size="10.5" fill="#5c6561" text-anchor="start" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >4</text>
+<text x="610" y="132" font-size="11.5" fill="#17211f" text-anchor="start" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >looped, 2 loops</text>
+<text x="800" y="132" font-size="11" fill="#5c6561" text-anchor="end" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >440 tok/s</text>
+<rect x="610" y="138" width="102" height="12" rx="3" fill="#cfe58a" stroke="#a9c24a" />
+<text x="718" y="148" font-size="10.5" fill="#5c6561" text-anchor="start" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >6</text>
+<text x="610" y="178" font-size="11.5" fill="#17211f" text-anchor="start" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >looped, 3 loops</text>
+<text x="800" y="178" font-size="11" fill="#5c6561" text-anchor="end" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >354 tok/s</text>
+<rect x="610" y="184" width="136" height="12" rx="3" fill="#cfe58a" stroke="#a9c24a" />
+<text x="752" y="194" font-size="10.5" fill="#5c6561" text-anchor="start" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >8</text>
+<text x="610" y="224" font-size="11.5" fill="#17211f" text-anchor="start" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >looped, 4 loops</text>
+<text x="800" y="224" font-size="11" fill="#5c6561" text-anchor="end" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >304 tok/s</text>
+<rect x="610" y="230" width="170" height="12" rx="3" fill="#cfe58a" stroke="#a9c24a" />
+<text x="786" y="240" font-size="10.5" fill="#5c6561" text-anchor="start" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >10</text>
+<line x1="610" y1="252" x2="800" y2="252" stroke="#d9dfdc" stroke-dasharray="3 3"/>
+<text x="610" y="274" font-size="11.5" fill="#17211f" text-anchor="start" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >standard, 8 layers</text>
+<text x="800" y="274" font-size="11" fill="#5c6561" text-anchor="end" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >367 tok/s</text>
+<rect x="610" y="280" width="136" height="12" rx="3" fill="#d3deee" stroke="#b9c6d8" />
+<text x="752" y="290" font-size="10.5" fill="#5c6561" text-anchor="start" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >8</text>
+<text x="610" y="326" font-size="11" fill="#5c6561" text-anchor="start" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace" >bar = layer passes per token</text>
+<text x="610" y="344" font-size="11.5" fill="#3f4946" text-anchor="start" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >speed follows passes run,</text>
+<text x="610" y="360" font-size="11.5" fill="#3f4946" text-anchor="start" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif" >not weights stored</text>
+</svg>

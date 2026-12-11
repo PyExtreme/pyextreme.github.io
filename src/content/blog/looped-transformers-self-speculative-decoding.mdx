@@ -1,0 +1,367 @@
+---
+title: "Looped transformers and self-speculative decoding: building one and measuring it"
+description: "One set of weights that can think shallow or deep, and drafts its own tokens. I built a looped transformer from scratch on a laptop, then ran a real 1.4B looped model on one GPU: 1.7× faster decoding with no draft model, and a KV-cache bill that shows when you should not use one."
+lede: "A looped transformer runs the same layers several times instead of stacking new ones, so you get depth without extra parameters and can choose how much compute to spend on each call. Its early loops can also act as its own draft model for speculative decoding. This post builds the idea from first principles, shows where my first attempt went wrong, and measures the result against standard models on accuracy, speed, memory and cost."
+date: "2026-12-11"
+tags:
+  - "Looped transformers"
+  - "Speculative decoding"
+  - "LLM inference"
+  - "KV cache"
+  - "PyTorch"
+  - "CUDA graphs"
+prerequisites: "How a decoder-only transformer generates text one token at a time, and roughly what a KV cache is. Everything else is explained as we go."
+---
+
+import LoopedTokenDepth from '../../components/explainers/LoopedTokenDepth.astro';
+
+**TL;DR**
+
+- A **looped transformer** reuses one block of layers several times. It saves parameters, but not time: decode speed follows the number of layer passes you run, not the number of layers you store.
+- Its early loops are a **free draft model**. Drafting with 1 of 4 loops and checking with all 4 made ByteDance's looped [Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) **1.7× faster** on one NVIDIA L4 (18.0 → 30.9 tokens/s), with the same output. The classic two-model approach gave a standard model of similar size only 1.23×.
+- With that speed-up, Ouro-1.4B is close to a model almost 3× its size on quality (GSM8K 76% vs 81% for Qwen3-4B) and **faster than it** at batch 1.
+- **The catch is memory.** Every loop keeps its own KV cache, so Ouro stores 786 KB per token against 115 KB for Qwen3-1.7B. It fits 7× fewer concurrent requests and delivers 3.7× less throughput at batch 32. Looped models are a good deal for low-latency, low-concurrency serving and a bad one for high-throughput batch serving.
+- My from-scratch attempt on a laptop **did not pay off**, and the reason is the most useful lesson here: getting a looped model to use its depth is a training problem first.
+
+The whole project, including four smoke runs, cost about **$3.90 of GPU time**.
+
+## What you will learn
+
+1. Why generating text is slow, and why that makes speculative decoding work.
+2. What a looped transformer is, and what it does and does not save.
+3. How to train one so the later loops actually do something (my first run failed at this).
+4. How self-speculative decoding works, and how to build it so the output is provably unchanged.
+5. How to compare a new architecture fairly: same parameters, same compute and same quality.
+
+I wrote this the way I learned it. For each experiment I wrote down a prediction before running anything, then explained the gap between the guess and the result. Where I was wrong, I say so, because those were the parts I learned the most from.
+
+## Part 1: the three ideas you need
+
+### Idea 1: decoding is limited by memory, not maths
+
+To produce one token, the model runs a forward pass through every layer. At batch size 1 that pass does very little arithmetic, but it has to read every weight from GPU memory. The GPU spends most of the step waiting on memory reads.
+
+A back-of-envelope check: an NVIDIA L4 reads memory at about 300 GB/s. Qwen3-1.7B has 3.4 GB of weights in bf16, so just reading them takes about 11 ms. I measured 18.7 ms for a real forward pass, and the rest is overhead. The arithmetic itself is not the bottleneck.
+
+That has a surprising consequence. If you push **7 tokens** through the model instead of 1, you still read the weights once, so it costs almost the same:
+
+| one forward pass on an L4 | 1 token | 7 tokens |
+|---|---|---|
+| Ouro-1.4B, 1 loop | 14.3 ms | 14.6 ms |
+| Ouro-1.4B, all 4 loops | 55.2 ms | 56.6 ms |
+| Qwen3-0.6B | 9.1 ms | 9.5 ms |
+| Qwen3-1.7B | 18.7 ms | 20.1 ms |
+
+Checking 7 tokens is nearly free compared with generating 1. Keep that in mind, because the rest of this post depends on it.
+
+### Idea 2: speculative decoding
+
+Speculative decoding ([Leviathan et al. 2023](https://arxiv.org/abs/2211.17192)) uses that free checking:
+
+1. A cheap **draft** model guesses the next *k* tokens, one at a time.
+2. The big **target** model runs once over all *k* guesses together, which costs about the same as generating one token.
+3. Keep the longest run of guesses that match what the target would have produced, plus one token from the target itself (either the correction at the first mismatch, or a bonus token if every guess matched).
+
+With greedy decoding the output is **exactly** what the target would have produced alone. You do fewer slow passes and get the same text.
+
+How much faster it gets depends on two numbers: how often a draft token is accepted (call it α), and how expensive one draft pass is relative to a target pass (call it c). Ignoring overhead:
+
+```text
+speed-up ≈ tokens produced per round / (k · c + 1)
+```
+
+The numerator grows with α and k. The denominator grows with k and c. A good drafter is accurate *and* cheap. The usual price is a second model that has to be trained, served, and kept in sync with the target.
+
+### Idea 3: looped transformers
+
+A standard transformer has N unique layers and runs each once. A looped transformer keeps a small block and runs it r times, often with a few unique layers before (the *prelude*) and after (the *coda*):
+
+![A standard transformer with eight unique layers next to a looped transformer whose two-layer core runs r times, and a bar chart showing that decode speed follows layer passes, not stored weights](/images/blog/looped-transformers/looped-vs-standard.svg)
+
+Parameters grow with unique layers. Compute grows with the number of loops. Because r is just a loop count, **you can change it per call**: the same weights can run as a fast shallow model or a slower deep one. The bars on the right are measured from my small models in Part 2. A looped model at 3 loops and a standard 8-layer model run the same number of layer passes, and they decode at the same speed (354 vs 367 tokens/s). **Looping saves parameters, not time.**
+
+Ouro, the real model used in Part 3, takes this to the extreme. There is no prelude or coda: its whole 24-layer stack runs 4 times, which makes 96 layer passes per token with the weights of a 24-layer model.
+
+### Putting them together: the model drafts for itself
+
+If you can stop a looped model after 1 loop and read off a prediction, those early loops are a draft model. It needs no extra weights and no extra training, and it comes from the same network that will check it.
+
+One property makes this clean in Ouro. **Loop u at a position depends only on earlier loops at that position, and on loop u at earlier positions.** So running only the first d loops computes *exactly* what the full model computes at depth d. The draft is a real depth-d model, not an approximation, and the keys and values it writes into the cache are exactly the ones verification would compute. Verification can skip the loops the draft already ran.
+
+![One round of self-speculative decoding: four tokens drafted with one loop each, one four-loop pass that checks all of them at once, three drafts accepted and the fourth replaced by the full model's token](/images/blog/looped-transformers/self-spec-round.svg)
+
+The questions for the rest of the post:
+
+1. Does a looped model match a standard one on quality, at the same parameters or the same compute?
+2. How often are self-drafts accepted, and what real speed-up does that give?
+3. Is that better than the standard two-model approach?
+4. What does it cost to serve?
+
+## Part 2: building one from scratch (and why it did not pay off)
+
+### The setup
+
+I started small enough to run on an Apple M1 with 8 GB of RAM: PyTorch on the Apple GPU, 33M tokens of [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) with a 4,096-token vocabulary. One model file can be built as a standard stack or a looped one. Each loop gets its own KV-cache slot, so drafting and verification can share a cache later. Before training anything, tests confirm that cached decoding matches a full recompute and that rejected tokens can be rolled back. Speculative decoding depends on both, and bugs here are silent.
+
+The looped forward pass is short. Simplified:
+
+```python
+h = prelude(embed(tokens))
+e = h                              # remember the input
+for i in range(n_loops):
+    h = h + inject(e)              # input injection; inject starts at zero
+    for layer in core:             # the same core layers every loop
+        h = layer(h, cache_slot=next_slot())
+    if training:
+        exits.append(coda(h))      # every loop can make a prediction
+logits = head(coda(h))
+```
+
+To compare fairly, I trained three models for 3,000 steps each (24.6M tokens). A looped model is cheap in one way and expensive in another, so it needs one baseline for each:
+
+| model | unique layers | layers run per token | what it controls for |
+|---|---|---|---|
+| std4 | 4 | 4 | same **parameters** as the looped model |
+| loop | 4 (1 prelude + 2 shared core + 1 coda) | 8 at 3 loops | |
+| std8 | 8 | 8 | same **compute** as the looped model at 3 loops |
+
+My prediction before running: the looped model would land between std4 and std8 on loss, closer to std8.
+
+### Run 1: the loops did nothing
+
+| model | loops | validation loss (lower is better) |
+|---|---|---|
+| std4 | n/a | 2.152 |
+| loop | 1 | 2.401 |
+| loop | 2 to 6 | 2.396 |
+
+Extra loops changed almost nothing. I measured how much each loop moved the hidden state: after loop 2, the changes were 19%, then 5%, then 1.6%. The later loops had learned to do nothing.
+
+Three training choices caused it, and together they made doing nothing the easiest solution:
+
+- **Every exit was weighted equally in the loss.** The loop-1 prediction counted as much as the final one, so the model was pushed to finish its work in loop 1.
+- **A quarter of training steps ran only one loop.** The loop count was sampled uniformly from 1 to 4, so loop 1 always had to be good on its own.
+- **Input injection replaced the state instead of adding to it.** Each loop partly threw away what the previous loop had computed.
+
+### Run 2: the loops work, but do not pay off
+
+The fixes: injection now *adds* to the state and starts at zero, the final exit is weighted above the early exits, and the loop count is sampled around 3 (1 + Poisson(2), capped at 4).
+
+| model | loops | layers run | params | val loss | decode tokens/s |
+|---|---|---|---|---|---|
+| std4 | n/a | 4 | 4.20M | 2.162 | 891 |
+| loop | 1 | 4 | 4.26M | 2.277 | 887 |
+| loop | 2 to 3 | 6 to 8 | 4.26M | **2.256** | 526 to 677 |
+| loop | 8 | 18 | 4.26M | 2.306 | 230 |
+| std8 | n/a | 8 | 7.35M | **2.117** | 536 |
+
+The loops now change the state substantially (52%, 34%, 26%), but my prediction was still wrong:
+
+- Loss improves only from 1 to 2 loops, then gets *worse* past the depth used in training. You cannot buy more quality just by looping longer.
+- The looped model is **worse than std4 at every depth**, despite the same parameters and up to twice the compute.
+
+I also tried a synthetic task that should need depth, chained lookups such as `f=3;k=f+4;d=k-2;?d` with arithmetic mod 10, because the looped-transformer papers report their gains on reasoning rather than next-word prediction. Three pilots with different formats and a difficulty curriculum all stalled. One-step lookups reached about 40% and longer chains stayed at chance. A 3M-parameter model with this little training cannot learn it, so I stopped there.
+
+### What Part 2 taught me
+
+- **Looping is a training problem first.** Whether later loops do anything depends on the loss weighting, how the loop count is sampled, and how the input is fed back in.
+- **Self-drafting and depth pull in opposite directions.** Training early loops to predict well, which drafting needs, also lets the model stop using its later loops.
+- **Report a speed-up next to the quality gap.** If 1 loop is nearly as good as 4, drafts are accepted often, but then you could just run 1 loop.
+- **The KV cache grows with loops, not with parameters.** At 3 loops, the looped model stores exactly as much KV per token as std8 (16.4 KB), with 42% smaller weights.
+
+That last point matters a lot at real scale, so I moved to a model that had been pretrained properly as a looped model.
+
+## Part 3: a real looped model on one GPU
+
+### The setup
+
+One AWS spot instance with an NVIDIA L4 (24 GB), bf16, batch 1 and greedy decoding unless stated. I chose the baselines so that each one answers a different question:
+
+| model | role |
+|---|---|
+| [Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | looped: one 24-layer stack run 4 times |
+| Qwen3-1.7B-Base | standard model with about the same weight memory |
+| Qwen3-4B-Base | standard model with about the same quality |
+| Qwen3-0.6B-Base | draft model for classic two-model speculative decoding |
+
+### What I had to build
+
+Ouro's released code always runs all 4 loops, and its batched generation breaks with left padding. So I wrote my own decoder on top of its layers:
+
+- It runs any range of loops, with one KV-cache slot per (loop, layer): 96 slots.
+- Rejected drafts are rolled back in O(1). The cache is preallocated, so rollback just moves a length pointer.
+- A **reuse** mode skips the loops the draft already ran when verifying.
+- A second version runs the same decoders as **CUDA graphs** with a static cache, so timings measure the model and not Python overhead.
+
+73 tests check both against Hugging Face's own forward pass and `generate`. In fp32, speculative output must equal plain greedy output token for token at every draft depth and length. On the real model, my per-loop logits match Hugging Face's exactly.
+
+The core of one speculative round, simplified from the real decoder:
+
+```python
+# draft: run only loops [0, d) for k tokens, one at a time
+drafts, tok = [], pending
+for i in range(k):
+    h = run_loops(embed(tok), pos=n - 1 + i, loops=(0, d))
+    tok = argmax(lm_head(h))
+    drafts.append(tok)
+
+# verify: one pass over [pending] + drafts through all R loops
+target = argmax(lm_head(run_loops(embed([pending] + drafts), pos=n - 1, loops=(0, R))))
+
+# accept the longest matching prefix, then take the model's own next token
+m = 0
+while m < k and drafts[m] == target[m]:
+    m += 1
+out += drafts[:m] + [target[m]]
+cache.truncate(n + m)          # O(1) rollback of everything after the last kept token
+```
+
+In reuse mode, the verify step starts from the draft's saved hidden states and runs only loops d to R. That is valid because of the property from Part 1: the draft already computed those first d loops exactly.
+
+### Does depth buy accuracy?
+
+GSM8K (grade-school maths, 300 problems, 4-shot) needs multi-step reasoning. MMLU (600 multiple-choice questions, zero-shot) mostly needs stored knowledge.
+
+| model | layer passes per token | GSM8K | MMLU |
+|---|---|---|---|
+| Ouro, 1 loop | 24 | 22.7% | 39.0% |
+| Ouro, 2 loops | 48 | 58.0% | 63.2% |
+| Ouro, 3 loops | 72 | 75.0% | 69.8% |
+| **Ouro, 4 loops (trained depth)** | 96 | **76.0%** | **71.7%** |
+| Ouro, 5 loops | 120 | 76.0% | 70.2% |
+| Ouro, 6 loops | 144 | 71.3% | 68.3% |
+| Qwen3-1.7B | 28 | 64.7% | 65.7% |
+| Qwen3-4B | 36 | 81.0% | 73.0% |
+
+- Depth matters a lot up to 3 loops, then flattens. Running past the trained depth makes things **worse**, the same pattern as my small model.
+- Ouro's headline claim mostly holds: at 1.4B parameters it lands near the 4B model and well above the 1.7B one.
+- **3 loops is almost free accuracy-wise** (75% vs 76% on GSM8K) and 25% cheaper. That is a simple alternative to speculation, but a lossy one.
+
+### Which tokens need depth?
+
+On about 21,000 tokens Ouro generated across maths, code, SQL and prose, I measured for each token the fewest loops that already give the same prediction as all 4. Try it below. The samples are real model output, and the second view replays self-speculative decoding (1-loop drafts, k = 4) over the same tokens:
+
+<LoopedTokenDepth />
+
+| domain | 1 loop is enough | needs 2 | needs 3 | needs all 4 |
+|---|---|---|---|---|
+| math | 89.5% | 6.2% | 2.5% | 1.8% |
+| code | 91.4% | 5.1% | 2.0% | 1.5% |
+| SQL | 85.5% | 9.1% | 3.4% | 2.1% |
+| prose | 80.8% | 11.1% | 5.1% | 3.0% |
+
+Numbers, punctuation and whitespace are settled at 1 loop 93 to 95% of the time. The start of a word needs depth most (79% settled at 1 loop), because that is where the content gets chosen.
+
+**This is the result I found most interesting.** One loop agrees with four loops on about 87% of tokens, yet scores 23% on GSM8K instead of 76%. The few tokens it gets wrong are the ones that matter, and in a maths problem one wrong number ruins everything after it. You cannot just run 1 loop. But this is exactly what speculative decoding is good at: cheap drafts are right most of the time, and the full model catches the rest.
+
+Ouro also has a learned **exit gate** that is meant to decide when a token has had enough loops. Compared with the depth each token actually needed, it would run more loops than necessary on 96% of tokens and exit too early on 1%. Its correlation with real need is weak (Spearman 0.29). Adaptive depth from the gate would not save much. Speculation does not need to know in advance which tokens are hard; it just checks.
+
+### How good are the self-drafts?
+
+Because self-drafts are exact, greedy speculative decoding can be replayed offline from those per-loop predictions. Tokens produced per verification pass (plain decoding = 1.00):
+
+| drafter | k = 2 | k = 3 | k = 4 | k = 6 |
+|---|---|---|---|---|
+| Ouro's own 1st loop | 2.62 | 3.28 | 3.85 | 4.84 |
+| Ouro's own first 2 loops | 2.83 | 3.67 | 4.46 | 5.93 |
+| Ouro's own first 3 loops | 2.90 | 3.81 | 4.70 | 6.37 |
+| Qwen3-0.6B drafting for Qwen3-1.7B | 2.67 | 3.37 | 4.01 | 5.16 |
+
+A single loop of Ouro drafts about as well as a separately trained 0.6B model, and two loops beat it, with no extra weights. Prose is the hardest domain for every drafter, and code and maths are the easiest.
+
+### Measured speed
+
+Batch 1, 20 prompts (5 per domain), 128 new tokens, CUDA graphs:
+
+| setup | tokens/s | vs its own plain decoding | tokens per verify pass |
+|---|---|---|---|
+| Ouro plain (4 loops) | 18.0 | 1.00× | 1.00 |
+| **Ouro self-spec, 1-loop draft, k = 4, reuse** | **30.9** | **1.71×** | 3.65 |
+| Ouro self-spec, 1-loop draft, k = 3, reuse | 30.5 | 1.69× | 3.15 |
+| Ouro self-spec, 2-loop draft, k = 4, reuse | 24.8 | 1.38× | 4.31 |
+| Ouro self-spec, 3-loop draft, k = 3, reuse | 20.3 | 1.13× | 3.76 |
+| Qwen3-1.7B plain | 53.4 | 1.00× | 1.00 |
+| Qwen3-1.7B + 0.6B draft, k = 4 | 65.6 | 1.23× | 3.96 |
+| Qwen3-4B plain | 24.6 | | |
+
+Go back to the formula from Idea 2 to see why self-drafting wins. Both drafters are accepted about equally often, so the difference is in **c**, the relative cost of a draft:
+
+- An Ouro 1-loop draft costs 14.3 ms against 55.2 ms for the full model: **c = 0.26**.
+- A Qwen3-0.6B draft costs 9.1 ms against 18.7 ms for Qwen3-1.7B: **c = 0.49**. The 0.6B model is relatively heavy next to its 1.7B target.
+
+For Ouro at k = 4: 3.85 tokens per round / (4 × 0.26 + 1) ≈ 1.9× predicted, and 1.71× measured. The gap is real engineering overhead. More draft loops give better drafts but cost more than they save, so 1 loop is the sweet spot. Reuse helps only a little (1.65× → 1.71×), because at batch 1 re-running one loop inside the verify pass costs almost nothing anyway.
+
+**A trap worth knowing about.** In eager PyTorch, without CUDA graphs, Python overhead dominates at batch 1. There, two-model speculation made Qwen *slower* (0.78×) and Ouro looked 3× slower than Qwen3-1.7B. Ouro still gained 1.75×, because its plain decoding was slow enough to leave room. Measured in the wrong setting, I would have concluded the baseline does not work at all.
+
+### Is it really lossless?
+
+In fp32 the tests show token-for-token identical output every time. On the GPU in bf16, 60 to 85% of outputs are identical to plain decoding. That sounds bad until you check the baselines: Hugging Face's own `generate` differs from my plain decoder at the same rate (55% identical), and Qwen's CUDA-graph decoding differs from Qwen's eager decoding at 75%. In 109 of 111 first differences, the top two candidate tokens were within 0.25 logits of each other. That is bf16 rounding choosing a different winner in a near-tie, not a decoding bug. Two cases had larger gaps (0.5 and 1.5 logits); they are still on my list to rerun in fp32.
+
+The lesson: in bf16, "identical to greedy" is not a usable test. Compare against how much two correct decoders already disagree.
+
+### The catch: the KV cache
+
+| model | weights | KV cache per token | 1k-token requests that fit in 24 GB | tokens/s @ batch 1 | @ batch 8 | @ batch 32 |
+|---|---|---|---|---|---|---|
+| Ouro-1.4B | 2.9 GB | 786 KB | 22 | 11 | 87 | 255 |
+| Qwen3-1.7B | 3.4 GB | 115 KB | 152 | 33 | 258 | 943 |
+| Qwen3-4B | 8.0 GB | 176 KB | 87 | 26 | 182 | 542 |
+
+(Eager PyTorch with Hugging Face `generate`, so absolute rates are below the CUDA-graph ones. The ratios are what matter.)
+
+You can work out the KV numbers yourself. Each layer pass stores a key and a value for every KV head:
+
+```text
+Ouro-1.4B:  96 layer passes × 16 KV heads × 128 dims × 2 (K and V) × 2 bytes = 786 KB per token
+Qwen3-1.7B: 28 layers       ×  8 KV heads × 128 dims × 2 (K and V) × 2 bytes = 115 KB per token
+```
+
+Ouro's weights are small, but **every loop stores its own keys and values**, and it uses full-size KV heads where Qwen uses grouped-query attention. Its cache grows 6.9× faster per token than Qwen3-1.7B's. In serving, memory goes mostly to the KV cache of many concurrent requests, not to the weights. Under load it shows: at batch 32, Qwen3-1.7B delivers 3.7× Ouro's throughput and Qwen3-4B 2.1×.
+
+Sharing one KV cache across loops would fix this. Huginn, another looped model, reportedly tolerates that, and Ouro reportedly does not.
+
+## The scorecard
+
+| setup | GSM8K | MMLU | tokens/s, batch 1 | weights | KV per token | 1k-token requests in 24 GB | tokens/s, batch 32 |
+|---|---|---|---|---|---|---|---|
+| Ouro-1.4B, plain | 76.0% | 71.7% | 18.0 | 2.9 GB | 786 KB | 22 | 255 |
+| **Ouro-1.4B, self-spec (1-loop draft)** | 76.0% | 71.7% | **30.9** | 2.9 GB | 786 KB | 22 | not measured |
+| Ouro-1.4B, plain at 3 loops (lossy) | 75.0% | 69.8% | ~24 (from pass cost) | 2.9 GB | 590 KB | ~29 | not measured |
+| Qwen3-1.7B, plain | 64.7% | 65.7% | 53.4 | 3.4 GB | 115 KB | 152 | 943 |
+| Qwen3-1.7B + 0.6B draft | 64.7% | 65.7% | 65.6 | 4.6 GB | 230 KB | ~76 | not measured |
+| Qwen3-4B, plain | 81.0% | 73.0% | 24.6 | 8.0 GB | 176 KB | 87 | 542 |
+
+Speculation with greedy decoding does not change accuracy, so the self-spec rows reuse the plain accuracy.
+
+## When would I use a looped model?
+
+**Use one** when you serve a few users at a time and care about latency per request: an on-device assistant, an internal tool, an agent making one call at a time. With self-speculation, Ouro-1.4B is 5 points behind Qwen3-4B on GSM8K and 1 point behind on MMLU, 26% faster per request at batch 1, with a third of the weight memory. One caveat: Qwen3-4B could use a draft model too, and I did not measure that.
+
+**Avoid one** when you serve many requests at once. The per-loop KV cache is the real cost of looping, and a standard model wins by 2 to 4× on throughput.
+
+## Lessons I would pass on
+
+1. **Self-speculation is the natural way to serve a looped model.** The draft is free: no training, no extra weights, exact by construction. At a quarter of the cost of a full pass, it beats a separate draft model on cost while matching it on acceptance.
+2. **Depth is a dial, but the model's own gate cannot turn it.** Most tokens need one loop, the important few need four, and the exit gate cannot tell which is which. Speculation sidesteps the problem by checking instead of predicting.
+3. **Looping saves parameters, not time or KV memory.** Count layer passes, not layers.
+4. **Measure in the setting you will serve in.** Eager PyTorch at batch 1 reversed one of my conclusions. CUDA graphs fixed it.
+5. **Write the prediction down first.** I was wrong about the small model twice, and each wrong guess pointed at exactly what to investigate next.
+
+## What is still open
+
+- Rerun the two larger bf16 divergences in fp32 on the GPU to confirm they are numerical and not a bug in the reuse path. Both are k = 2 with reuse, and the fp32 CPU tests for reuse pass, so numerical drift is the likely cause.
+- Qwen3-4B with its own draft model, for a speed comparison at matched quality.
+- Speculation at batch sizes above 1, where it usually helps less.
+- A LoRA fine-tune on a narrow task such as text-to-SQL, to see whether self-draft acceptance improves when the output is more predictable.
+
+## Where this sits in the field
+
+Self-speculative decoding for looped models became an active research area in late 2026. [LoopSpec](https://arxiv.org/abs/2609.17184) (up to 6.83×), [WaveFront Decoding](https://arxiv.org/abs/2609.23033) (2.42× on Ouro-2.6B, up to 4.81× on Huginn-3.5B) and [LoopAhead](https://arxiv.org/abs/2610.21594) (up to 7.82×) report much larger speed-ups with smarter drafting schedules. Those are self-reported figures from the abstracts. This project does not try to beat them. It reproduces the core idea, checks it against the standard two-model approach on commodity hardware, and measures the serving cost that batch-1 papers tend to leave out. Two gaps remain open in practice: serving support (vLLM runs Ouro at a fixed depth) and behaviour under real request batching.
+
+## Further reading
+
+- Leviathan et al. 2023, [*Fast Inference from Transformers via Speculative Decoding*](https://arxiv.org/abs/2211.17192). Sections 2 and 3 are enough to start.
+- Geiping et al. 2025, *Scaling up Test-Time Compute with Latent Reasoning* (Huginn). The architecture and training sections explain input injection and random-depth training.
+- Zhu et al. 2025, [*Scaling Latent Reasoning via Looped Language Models*](https://arxiv.org/abs/2510.25741) (Ouro), especially the exit gate.
+- Saunshi et al. 2025, *Reasoning with Latent Thoughts: On the Power of Looped Transformers*, for why loops can behave like an implicit chain of thought.
+- Elhoushi et al. 2024, *LayerSkip*, the closest equivalent for standard models: train early exits, then self-draft from them.

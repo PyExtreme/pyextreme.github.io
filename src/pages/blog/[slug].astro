@@ -1,0 +1,53 @@
+---
+import { getCollection, render } from 'astro:content';
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import TableOfContents from '../../components/TableOfContents.astro';
+import { keepIdentifiers } from '../../data/site';
+import '../../styles/prose.css';
+import '../../styles/article.css';
+
+export async function getStaticPaths() {
+	const posts = await getCollection('blog', ({ data }) => !data.draft);
+	return posts.map((post) => ({ params: { slug: post.id }, props: { post } }));
+}
+
+const { post } = Astro.props;
+const { data } = post;
+const { Content, headings } = await render(post);
+const words = (post.body ?? '').split(/\s+/).filter(Boolean).length;
+const minutes = Math.max(1, Math.round(words / 220));
+const format = (d: string) => new Date(`${d}T00:00:00`).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
+---
+
+<BaseLayout title={data.title} description={data.description} type="article">
+	<main id="main" class="article-page">
+		<header class="article-header">
+			<p class="eyebrow"><a href="/blog/">Blog</a> · {format(data.date)}</p>
+			<h1 class="display-1" set:html={keepIdentifiers(data.title)} />
+			{data.lede && <p class="lede">{data.lede}</p>}
+			<dl class="article-meta">
+				{data.tags.length > 0 && (
+					<div>
+						<dt>Topics</dt>
+						<dd><ul class="chip-list">{data.tags.map((tag) => <li class="chip">{tag}</li>)}</ul></dd>
+					</div>
+				)}
+				{data.prerequisites && (
+					<div>
+						<dt>You should know</dt>
+						<dd>{data.prerequisites}</dd>
+					</div>
+				)}
+				<div>
+					<dt>Reading time</dt>
+					<dd>{minutes} min{data.updated && ` · updated ${format(data.updated)}`}</dd>
+				</div>
+			</dl>
+		</header>
+		<div class="article-layout">
+			<aside class="article-aside"><TableOfContents headings={headings} /></aside>
+			<div class="prose"><Content /></div>
+		</div>
+		<p class="backlink"><a href="/blog/">← All posts</a></p>
+	</main>
+</BaseLayout>

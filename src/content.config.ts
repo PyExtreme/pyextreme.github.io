@@ -57,4 +57,19 @@ const contributions = defineCollection({
 	}),
 });
 
-export const collections = { projects, contributions };
+const blog = defineCollection({
+	loader: glob({ pattern: '**/*.mdx', base: './src/content/blog' }),
+	schema: z.object({
+		title: z.string(),
+		description: z.string(),
+		lede: z.string().optional(),
+		date: isoDate,
+		updated: isoDate.optional(),
+		tags: z.array(z.string()).default([]),
+		/** What the reader should know before starting, shown in the post header. */
+		prerequisites: z.string().optional(),
+		draft: z.boolean().default(false),
+	}),
+});
+
+export const collections = { projects, contributions, blog };
