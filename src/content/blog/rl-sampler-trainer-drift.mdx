@@ -1,0 +1,243 @@
+---
+title: "When the sampler and the trainer disagree: drift in RL post-training, measured"
+description: "RL fine-tuning samples with vLLM and trains with PyTorch, and the two never compute quite the same probabilities. I built GRPO-style RL on Qwen3-0.6B with five off-policy corrections, implemented the new SeqSC centering from its equations, and measured how much drift real stacks have and what it does to training."
+lede: "Modern RL post-training uses two engines: a fast inference engine to generate samples and a training engine to compute gradients. They load the same weights but disagree slightly on every probability, so the model is trained on samples from a policy that is not quite itself. This post explains where that drift comes from, why it can quietly stop learning, how the corrections work, and what happened when I tested them on one GPU."
+date: "2026-12-12"
+tags:
+  - "Reinforcement learning"
+  - "GRPO"
+  - "LLM post-training"
+  - "vLLM"
+  - "Importance sampling"
+  - "PyTorch"
+prerequisites: "How a language model assigns a log-probability to each token it generates, and the basic idea of policy-gradient RL: make rewarded answers more likely and penalised ones less likely. The rest is built up step by step."
+---
+
+import RlDriftCurves from '../../components/explainers/RlDriftCurves.astro';
+
+**TL;DR**
+
+- In RL fine-tuning, **vLLM samples and PyTorch trains**. On my stack the two disagree very little out of the box: a KL of **0.001 per token**. FP8 serving weights raise that **7×**, to 0.008.
+- Per-token KL hides how bad it gets for whole answers. At an injected KL of 0.09 per token, a typical 18-token answer is about **6× less likely** under the trainer than under the sampler.
+- At that level, **uncorrected GSPO collapsed and never recovered.** Training accuracy fell from 12% to 3%. It did not blow up. It went quiet, and nothing in the loss or gradients looked alarming.
+- Every corrected run kept learning. The new **SeqSC** correction beat the older token-level centering for GSPO (**19.9% vs 16.0%**) and Seq-TIS (**20.7% vs 17.6%**), and lost for TOPR (19.5% vs 21.5%).
+- The reason shows in the logs: the older method was **throwing away signal**. It masked up to 17% of samples, or kept only 38% of each sample's weight. SeqSC kept 97 to 99%.
+- **Caveat up front:** these runs use one seed each. Each SeqSC-vs-SC gap is about one standard error, and only the GSPO gap holds at every checkpoint.
+
+Everything here, including the failed runs, used about **$9 of spot GPU time** on one NVIDIA L4.
+
+## What you will learn
+
+1. How RL with verifiable rewards works (the GRPO recipe), in one page.
+2. Why the sampling engine and the training engine disagree, and why even a tiny disagreement biases every update.
+3. How the standard corrections work (TIS, Seq-TIS, GSPO, TOPR) and what each one gives up.
+4. What "score centering" is, why the token-level version breaks for sequence-level weights, and how SeqSC fixes that.
+5. How to check a correction exactly on a toy model before spending GPU time on it.
+6. Four engineering mistakes that each cost me a GPU run, so they do not cost you one.
+
+As in my [previous post](/blog/looped-transformers-self-speculative-decoding/), I wrote a prediction down before each experiment and then explained the gap. Some of the predictions were wrong, and those are flagged.
+
+## Part 1: the ideas you need
+
+### RL with verifiable rewards, in one page
+
+The task is **Countdown**: combine 3 or 4 given numbers with arithmetic to hit a target. For example, use 3, 8 and 25 to make 49 (answer: 8 × 3 + 25). A program can check any answer, so the reward needs no human and no reward model: **+1 if correct, −1 if not**.
+
+The training loop, GRPO-style ([Shao et al. 2024](https://arxiv.org/abs/2402.03300)):
+
+1. Take 32 problems and **sample 8 answers to each** from the current model.
+2. Score every answer: +1 or −1.
+3. Give each answer an **advantage**: its reward minus the average reward of its group of 8. An answer that is right when its siblings are wrong gets a large positive advantage. If all 8 are wrong, every advantage is zero.
+4. Take one gradient step that makes positive-advantage answers more likely and negative-advantage ones less likely.
+
+There is no value network and no reward model. I take exactly **one** gradient step per batch, which matters later: it means the model being trained is the same model that produced the samples. Any mismatch left over comes only from the engines.
+
+### Two engines, two slightly different models
+
+Generating answers is the slow part, so it runs on an inference engine built for speed: **vLLM**, with fused kernels and bf16 maths. Gradients need a training framework: **PyTorch**, here in fp32 with bf16 autocast. After each step the new weights are pushed into vLLM.
+
+Both engines hold the same weights, but they do not compute exactly the same probabilities. Kernels differ, the order of additions differs, precision differs, and in production you might serve rollouts with quantized FP8 weights to save money. Call the sampler's distribution **q** and the trainer's **p**. In theory q = p; in practice q ≈ p.
+
+### Why "approximately the same" is a problem: drift
+
+The policy gradient wants an average over answers drawn from **p**:
+
+```text
+gradient = E_p[ A · ∇log p(y) ]
+```
+
+But the answers came from **q**. Here is the subtle part. Under the model's own distribution, the average of `∇log p(y)` is exactly zero (that is a property of any probability distribution). That is why an advantage that carries no information, such as the same constant for every answer, should produce no update at all.
+
+Under a *different* distribution q that average is no longer zero. So even a constant, information-free advantage moves the weights in some direction. That direction comes from numerical disagreement, not from the reward. That is **drift**. Each step adds a little, and the steps add up.
+
+### The standard fixes: importance weights
+
+The textbook correction reweights each sample by how much more likely it is under p than under q. That ratio can be taken per token or for the whole answer:
+
+| method | weight on each sample | what it gives up |
+|---|---|---|
+| **TIS** | the per-token ratio p/q, capped at 2 | ignores that a sequence's ratio is the product of its tokens' ratios |
+| **Seq-TIS** | the whole-answer ratio p(y)/q(y), capped at 2 | the product of many ratios gets tiny or huge, so the variance is high |
+| **GSPO** | the answer's per-token geometric-mean ratio; the answer is **masked out** if that leaves a narrow band | masked answers contribute nothing |
+| **TOPR** | full weight for positive answers; negative answers get the ratio capped at 1 | bias on negative answers |
+
+The trade-off is always the same. Reweighting adds variance, and clipping or masking adds bias and throws signal away.
+
+### Score centering, and why the token-level version breaks
+
+There is a different approach. Instead of reweighting, **subtract the drift directly**. At each position in the answer, compute what the weighted score would average to under q, and subtract it:
+
+```python
+# per position t, over the tokens v the sampler could have chosen
+center_t = sum(q_t[v] * u_t[v] * grad_log_p_t[v] for v in vocab)
+update  += A * (w * grad_log_p_t[y_t] - center_t)
+```
+
+If `center_t` is exactly the expected value of the first term, a constant advantage now produces zero update in expectation, whatever q is.
+
+**Token-level score centering (SC)** uses `u_t[v] = w`, the sample's weight. That is exact when the weight depends only on the current token. But the weights of Seq-TIS, GSPO and TOPR depend on **every** token in the answer, including tokens that come later. Pretending they don't makes the centering term wrong, and for Seq-TIS it is wrong enough to make things worse, as Part 2 shows.
+
+### SeqSC: centering that is exact for sequence weights
+
+SeqSC ([Zhang 2026](https://arxiv.org/abs/2612.02448), posted 2 December 2026) computes the correct centering term for sequence-level weights. For each candidate token, it needs the expected final weight given the answer so far *and* that candidate. For a raw product of ratios that is cheap: "ratio so far × this token's ratio". The problem is clipping and masking, which make the expectation hard to compute.
+
+SeqSC's trick has two parts:
+
+- **A mean-one running ratio.** Each token's ratio is divided by its own average under q, so the running product averages 1 instead of drifting toward 0 or infinity.
+- **Stop instead of clip.** When the running ratio would leave the method's allowed range, it *freezes* at that step instead of being clipped at the end. Because the stopping rule only looks at the past, the expected weight for each candidate token still has a closed form.
+
+The paper proves this makes the expected drift exactly zero. No code was released, so I implemented it from the equations.
+
+Two practical details that the paper's exactness depends on:
+
+- **vLLM only returns the top-k log-probabilities** per position (I used k = 128), not the full vocabulary. The rest of the distribution is modelled as proportional to p. That is exact only if the top 128 hold almost all of the probability. On the real model they held at least 99.99% at every position.
+- **Divide the loss by a fixed number** (samples × maximum length), not by the number of tokens in the batch. A divisor that depends on the batch is correlated with the samples and quietly breaks exactness.
+
+## Part 2: check it exactly before spending GPU time
+
+Gradient estimates on a real model are noisy, so a small bias would be invisible. I built a **toy autoregressive model** with a tiny vocabulary and short sequences, small enough that every possible sequence can be listed. On it the expected gradient is not estimated. It is **computed exactly**, by summing over all sequences.
+
+The test: give every sample the same constant advantage. A correct method must produce an expected update of exactly zero. Here is the size of the drift at a mismatch of KL 0.056 per token:
+
+| method | no centering | token SC | SeqSC |
+|---|---|---|---|
+| plain policy gradient | 1.4e-1 | ~0 | ~0 |
+| TIS (token ratio, cap 2) | 9.2e-3 | ~0 | ~0 |
+| Seq-TIS | 3.1e-2 | **1.0e-1** | ~0 |
+| GSPO (A > 0 / A &lt; 0) | 1.4e-1 / 5.7e-2 | 7.3e-2 / 9.3e-2 | ~0 |
+| TOPR (A > 0 / A &lt; 0) | 1.4e-1 / 5.2e-2 | ~0 / 6.6e-2 | ~0 |
+
+- **SeqSC removes drift exactly for every method**, to about 1e-16 in float64.
+- **Token SC is exact only for per-token weights.** For Seq-TIS it makes drift **3× worse** than no centering at all. I predicted it would help a little. The paper reports the same direction in accuracy.
+- The top-k approximation is exact only when the top-k holds most of the probability. With a top-2 out of 5 tokens on the toy, it is not exact, which is why I logged the top-128 mass on every real step.
+
+This became the strongest test in the suite: 95 tests run on a laptop in about 2 seconds, and the core one checks the paper's main theorem to 1e-12 for every method, both advantage signs and two mismatch strengths.
+
+The lesson is worth more than the table. **An exact toy tells you which comparisons are worth GPU time**, and it predicted the GPU result for Seq-TIS before I ran it.
+
+## Part 3: how much drift does a real stack have?
+
+One NVIDIA L4, vLLM 0.35 in bf16 as the sampler, the PyTorch trainer in fp32 with bf16 autocast, Qwen3-0.6B, 16 Countdown problems × 8 samples, no training:
+
+| sampler setting | KL(q‖p) per token | answers at least 2× less likely under p |
+|---|---|---|
+| none (vLLM bf16 vs the trainer) | 0.0011 | 0% |
+| int8 weights | 0.0030 | 2% |
+| FP8 weights | 0.0081 | 13% |
+| weight noise σ = 0.02 | 0.0101 | 19% |
+| weight noise σ = 0.05 | 0.0886 | 77% |
+
+My prediction was that kernel differences alone would be in the 0.01 range. They were 10× smaller. **On this stack, the first-order risk is quantized serving, not kernel differences**: FP8 weights add 7× the baseline drift. If you plan to serve RL rollouts in FP8 to save money, measure the KL first.
+
+To reproduce the paper's stress test, I injected noise into the sampler's weights and picked σ = 0.05, which gives KL 0.09, slightly harsher than the paper's hardest 0.6B setting (0.063).
+
+**Per-token KL undersells the problem.** At σ = 0.05 the mean sequence log-ratio is about −1.8. A typical 18-token answer therefore has p/q ≈ e^−1.8 ≈ 0.16: the trainer thinks it is about 6× less likely than the sampler did, with a spread of 1 to 1.5 nats between answers. That is the regime where sequence-level methods clip or mask heavily.
+
+## Part 4: does drift break training?
+
+Seven runs, 200 steps each, σ = 0.05, the same seed. GSPO with no correction, then token SC and SeqSC for each of GSPO, Seq-TIS and TOPR. Each step samples 32 problems × 8 answers and takes one plain-SGD step. Switch between metrics below, and hover or use the arrow keys for exact values:
+
+<RlDriftCurves />
+
+| method | no correction | token SC | SeqSC |
+|---|---|---|---|
+| GSPO | 10.2%, **collapsed** | 16.0% | **19.9%** (best 21.1%) |
+| Seq-TIS | | 17.6% (best 19.5%) | **20.7%** (best 21.1%) |
+| TOPR | | **21.5%** | 19.5% (best 19.9%) |
+
+Eval accuracy at step 199, greedy decoding with clean weights on 256 held-out problems. The base model scores 9.4%.
+
+### The collapse was quiet
+
+The collapse rule is the paper's: training accuracy over the last 5% of steps falls below half of its smoothed peak. Only uncorrected GSPO collapsed. Its training accuracy peaked at 11.7% around step 14 and ended at 2.7%.
+
+What surprised me is what it looked like. I expected a blow-up: NaNs, a gradient spike, a loss going wild. Instead the **gradient norm shrank tenfold** and the KL to the sampler *fell*. Once training accuracy is near 3%, almost every group of 8 answers is all wrong, so every advantage is zero and there is nothing to learn from. The run did not crash. It just stopped learning, and nothing in the loss curve said so.
+
+Two practical takeaways:
+
+- **Watch training accuracy, not just eval.** Greedy eval with clean weights still looked fine at step 50 (13.7%). It lagged the collapse by about 50 steps.
+- **A shrinking gradient norm is not a sign of convergence** when accuracy is falling.
+
+### Why SeqSC won where it won
+
+No corrected run collapsed in 200 steps. So SeqSC's advantage did not come from preventing a visible instability. It came from **keeping signal the older method threw away**:
+
+| run | samples discarded or stopped | mean sample weight | final training accuracy |
+|---|---|---|---|
+| GSPO + SC | 7% of positive, 17% of negative answers masked | 0.76 | 14.0% |
+| GSPO + SeqSC | under 0.3% stopped | 1.00 | 22.6% |
+| Seq-TIS + SC | clipped, not masked | **0.38** | 15.9% |
+| Seq-TIS + SeqSC | 20% of positive, 8% of negative stopped early | 0.97 to 0.99 | 20.2% |
+| TOPR + SC | negatives truncated by design | 0.89 | 18.0% |
+| TOPR + SeqSC | 32% of negatives stopped (cap 1, by design) | 1.00 | 19.3% |
+
+Seq-TIS + SC is the clearest case. With p/q around 0.16 for a typical answer, the raw sequence weight is tiny, so each sample counts for only 38% of what it should. SeqSC's mean-one running ratio keeps the weight near 1. Seq-TIS + SC is also the run whose eval faded in its last 50 steps (19.5% → 17.6%), which is what the toy model predicted for a biased centering.
+
+**SeqSC is not a free win everywhere.** TOPR already keeps full weight on positive answers, so there was less signal to recover, and with SeqSC it finished 2 points lower, within noise. TOPR + SeqSC actually led at every checkpoint up to step 150 before TOPR + SC overtook it. The paper's claim is about bias. Whether less bias means more accuracy depends on how much signal the baseline was wasting.
+
+### How much to believe this
+
+On 256 eval problems the standard error is about 2.4 points, so a 3 to 4 point gap between two runs is about one standard error of the difference. Each cell is one seed; the paper uses 10 to 80 runs per setting. The GSPO result is the strongest: SeqSC is ahead at every checkpoint from step 25 on, by 4 to 8 points after step 50. The other two are suggestive. More seeds come next, and I will update this post with them.
+
+## Part 5: four mistakes that each cost a GPU run
+
+**Padding with −inf is a trap.** vLLM sometimes returns fewer than 128 top log-probabilities. I padded the missing slots with −inf, and the centering term computed `q · log q`, which gave `0 · ∞ = NaN` on every step. A NaN guard skipped those updates, so no weights were corrupted, but the whole smoke run trained nothing. The fix is to treat non-finite slots as absent before any arithmetic, plus a regression test.
+
+**The vocabulary logits, not the model, set peak memory.** A 0.6B model is small, but the output layer produces one score per vocabulary entry per token:
+
+```text
+8 answers × 512 tokens × 151,936 vocab entries × 4 bytes (fp32) = 2.32 GiB for one tensor
+```
+
+Answers are usually about 18 tokens long, so this almost never happened, until one rare 512-token answer landed in a micro-batch. Four of seven runs ran out of memory partway. Micro-batches are now capped by rows × longest row (1,024 tokens), not by row count.
+
+**A fixed seed replays the crash.** Resumed runs regenerate the same batch, so a relaunch without a real fix crashes at the same step. My first memory fix had the right idea and too loose a default, and I found out by watching two runs crash on exactly the same steps again.
+
+**Write the device into every helper.** A float64 helper created tensors on the CPU and crashed only on the GPU. The test now runs with PyTorch's `meta` default device, so the laptop catches it.
+
+## Lessons I would pass on
+
+1. **Measure your drift before choosing a correction.** On a plain bf16 vLLM plus PyTorch stack it was tiny. Quantized serving is where it grows.
+2. **Per-token KL is the wrong unit for sequence-level methods.** Multiply by the answer length to see how far apart whole answers are.
+3. **Collapse can be silent.** Track training accuracy and the share of all-wrong groups, not only loss and gradient norm.
+4. **A correction that masks or shrinks samples is paying for safety with signal.** Log how much it throws away. That number explained every result here.
+5. **Build an exact toy first.** It caught a 3× bias in a reasonable-looking method in two seconds, on a laptop.
+
+## What is still open
+
+- **More seeds.** One seed per run makes these results directional, not conclusive.
+- **Real mismatch instead of injected noise.** Training under FP8 weights, an FP8 KV cache, or a sampler a few steps behind the trainer (asynchronous RL) is the experiment that answers the production question.
+- **Longer answers.** Qwen3-0.6B in non-thinking mode answers in about 18 tokens, and the paper allows 512. Longer answers make sequence ratios more extreme, which may be why my GSPO + SC masked 17% of negatives where the paper reports 99 to 100%. That explanation is untested.
+- **Longer runs.** The paper sees some collapses after 200 steps.
+- **Full int8.** My int8 quantizes weights only. The paper's also quantizes activations and the KV cache, which is why its KL (0.024) is 8× mine.
+
+## Where this sits in the field
+
+Sampler/trainer mismatch became a recognised failure mode of RL post-training in 2025, starting with the TIS write-up by Yao et al. (*Your Efficient RL Framework Secretly Brings You Off-Policy RL Training*). Sequence-level methods followed: GSPO ([Zheng et al. 2025](https://arxiv.org/abs/2507.18071)) and TOPR. SeqSC is the first correction with an exactness proof for sequence-level weights. This project does not try to beat the paper's numbers. It checks that the theory holds exactly in code, reproduces the direction of the main result on one L4, and measures how much drift a real vLLM plus PyTorch stack has.
+
+## Further reading
+
+- Shao et al. 2024, [*DeepSeekMath*](https://arxiv.org/abs/2402.03300), section 4.1, for GRPO.
+- Liu et al. 2025, [*Understanding R1-Zero-Like Training*](https://arxiv.org/abs/2503.20783) (Dr. GRPO), section 3, on why dividing by each answer's length biases the update.
+- Yao et al. 2025, *Your Efficient RL Framework Secretly Brings You Off-Policy RL Training*, for where the mismatch comes from.
+- Zhang 2026, [*SeqSC*](https://arxiv.org/abs/2612.02448), section 2 for the drift decomposition and the equations for the stopped running ratio.

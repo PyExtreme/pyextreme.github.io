@@ -1,0 +1,256 @@
+---
+// Training curves for the seven RL runs (Qwen3-0.6B, Countdown, sampler weight noise sigma 0.05, seed 0).
+// Small multiples per method; one series per centering mode. Paths are drawn at build time, hover in the script.
+import curves from '../../data/blog/rl-drift-curves.json';
+
+type Run = { eval: [number, number][]; train: number[]; w: number[]; grad: number[] };
+const data = curves as Record<string, Run>;
+
+const series = [
+	{ id: 'none', label: 'none', color: '#257de0', marker: 'circle' },
+	{ id: 'sc', label: 'SC', color: '#f47230', marker: 'square' },
+	{ id: 'seqsc', label: 'SeqSC', color: '#00b894', marker: 'diamond' },
+] as const;
+const panels = [
+	{ id: 'gspo', label: 'GSPO', runs: ['none', 'sc', 'seqsc'] },
+	{ id: 'seqtis', label: 'Seq-TIS', runs: ['sc', 'seqsc'] },
+	{ id: 'topr', label: 'TOPR', runs: ['sc', 'seqsc'] },
+];
+const metrics = [
+	{ id: 'eval', label: 'Eval accuracy', unit: '%', min: 8, max: 23, ticks: [10, 15, 20], note: 'Greedy decoding with clean weights on 256 held-out problems, every 25 steps. The base model scores 9.4%. Standard error is about 2.4 points at each checkpoint.' },
+	{ id: 'train', label: 'Training accuracy', unit: '%', min: 0, max: 27, ticks: [0, 10, 20], note: 'Share of sampled answers that were correct, 10-step moving average. This is where collapse shows first.' },
+	{ id: 'w', label: 'Sample weight kept', unit: '', min: 0, max: 1.1, ticks: [0, 0.5, 1], note: 'Mean weight each sample gets in the update, 10-step moving average. 1.0 means full signal; masked or clipped samples pull it down.' },
+	{ id: 'grad', label: 'Gradient norm', unit: '', min: 0, max: 0.13, ticks: [0, 0.05, 0.1], note: 'Size of each update, 10-step moving average. Uncorrected GSPO goes quiet instead of exploding.' },
+] as const;
+
+const W = 250, H = 200, X0 = 26, X1 = 174, Y0 = 16, Y1 = 172;
+const sx = (s: number) => X0 + (s / 199) * (X1 - X0);
+
+function points(run: Run, metric: string): [number, number][] {
+	if (metric === 'eval') return run.eval;
+	const vals = run[metric as 'train' | 'w' | 'grad'];
+	return vals.map((v, i) => [i, metric === 'train' ? v * 100 : v]);
+}
+const fmt = (metric: string, v: number) => (metric === 'eval' || metric === 'train' ? `${v.toFixed(1)}%` : metric === 'w' ? v.toFixed(2) : v.toFixed(3));
+
+const charts = metrics.map((m) => {
+	const sy = (v: number) => Y1 - ((v - m.min) / (m.max - m.min)) * (Y1 - Y0);
+	return {
+		...m,
+		sy,
+		panels: panels.map((p) => {
+			const lines = p.runs.map((sid) => {
+				const s = series.find((x) => x.id === sid)!;
+				const pts = points(data[`${p.id}_${sid}`], m.id);
+				const d = pts.map(([x, y], i) => `${i ? 'L' : 'M'}${sx(x).toFixed(1)} ${sy(y).toFixed(1)}`).join(' ');
+				const last = pts[pts.length - 1];
+				return { ...s, d, pts, endY: sy(last[1]), endText: `${s.label} ${fmt(m.id, last[1])}` };
+			});
+			// push end labels apart so they never overlap
+			const order = [...lines].sort((a, b) => a.endY - b.endY);
+			let prev = -Infinity;
+			const labelY = new Map<string, number>();
+			for (const l of order) {
+				const y = Math.max(l.endY, prev + 13);
+				labelY.set(l.id, y);
+				prev = y;
+			}
+			const overflow = prev - (Y1 + 4);
+			if (overflow > 0) for (const [k, v] of labelY) labelY.set(k, v - overflow);
+			return { ...p, lines: lines.map((l) => ({ ...l, labelY: labelY.get(l.id)! })) };
+		}),
+	};
+});
+
+const clientData = Object.fromEntries(
+	metrics.map((m) => [m.id, Object.fromEntries(panels.map((p) => [p.id, Object.fromEntries(p.runs.map((sid) => [sid, points(data[`${p.id}_${sid}`], m.id)]))]))]),
+);
+---
+
+<figure class="rld theme-light" data-rl-drift data-metric="eval">
+	<figcaption class="rld-head">
+		<span class="rld-eyebrow">Interactive · 7 runs, Qwen3-0.6B, injected drift (KL 0.09 per token)</span>
+		<div class="rld-seg" role="group" aria-label="Metric">
+			{metrics.map((m, i) => <button type="button" data-set-metric={m.id} aria-pressed={i === 0 ? 'true' : 'false'}>{m.label}</button>)}
+		</div>
+	</figcaption>
+
+	<div class="rld-legend">
+		{series.map((s) => (
+			<span>
+				<svg width="26" height="12" aria-hidden="true"><line x1="1" y1="6" x2="25" y2="6" stroke={s.color} stroke-width="2" /><use href={`#rld-m-${s.marker}`} x="13" y="6" fill={s.color} /></svg>
+				{s.id === 'none' ? 'none (no correction)' : s.id === 'sc' ? 'SC (token-level centering)' : 'SeqSC (sequence-level centering)'}
+			</span>
+		))}
+	</div>
+
+	<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+		<defs>
+			<symbol id="rld-m-circle" viewBox="-5 -5 10 10" width="10" height="10" x="-5" y="-5" overflow="visible"><circle r="4" stroke="#fff" stroke-width="1.5" /></symbol>
+			<symbol id="rld-m-square" viewBox="-5 -5 10 10" width="10" height="10" x="-5" y="-5" overflow="visible"><rect x="-3.6" y="-3.6" width="7.2" height="7.2" rx="1" stroke="#fff" stroke-width="1.5" /></symbol>
+			<symbol id="rld-m-diamond" viewBox="-5 -5 10 10" width="10" height="10" x="-5" y="-5" overflow="visible"><path d="M0 -4.8 L4.8 0 L0 4.8 L-4.8 0 Z" stroke="#fff" stroke-width="1.5" /></symbol>
+		</defs>
+	</svg>
+
+	{charts.map((c, ci) => (
+		<div class="rld-metric" data-metric-panel={c.id} hidden={ci !== 0}>
+			<div class="rld-grid">
+				{c.panels.map((p) => (
+					<div class="rld-panel" data-panel={p.id} tabindex="0" aria-label={`${p.label}: ${c.label}. Use left and right arrow keys to read values.`}>
+						<div class="rld-title">{p.label}</div>
+						<svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${c.label} over 200 training steps for ${p.label}: ${p.lines.map((l) => l.endText).join(', ')} at the last step`}>
+							{c.ticks.map((t) => (
+								<g>
+									<line x1={X0} x2={X1} y1={c.sy(t)} y2={c.sy(t)} class="rld-grid-line" />
+									<text x={X0 - 6} y={c.sy(t) + 3.5} class="rld-tick" text-anchor="end">{t}</text>
+								</g>
+							))}
+							{[0, 100, 200].map((s) => <text x={sx(Math.min(s, 199))} y={H - 10} class="rld-tick" text-anchor="middle">{s}</text>)}
+							{p.lines.map((l) => (
+								<g>
+									<path d={l.d} fill="none" stroke={l.color} stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
+									{c.id === 'eval'
+										? l.pts.map(([x, y]) => <use href={`#rld-m-${l.marker}`} x={sx(x)} y={c.sy(y)} fill={l.color} />)
+										: <use href={`#rld-m-${l.marker}`} x={sx(199)} y={l.endY} fill={l.color} />}
+									<text x={X1 + 8} y={l.labelY + 3.5} class="rld-end">{l.endText}</text>
+								</g>
+							))}
+							<line class="rld-cross" x1="0" x2="0" y1={Y0} y2={Y1} visibility="hidden" />
+							<rect class="rld-hit" x={X0 - 6} y={Y0 - 8} width={X1 - X0 + 12} height={Y1 - Y0 + 16} fill="transparent" />
+						</svg>
+						<div class="rld-tip" hidden></div>
+					</div>
+				))}
+			</div>
+			<p class="rld-note">{c.note} Training step on the x-axis{c.unit === '%' ? ', percent on the y-axis' : ''}. One seed per run.</p>
+		</div>
+	))}
+
+	<script type="application/json" data-rld-data set:html={JSON.stringify(clientData)} />
+</figure>
+
+<style is:global>
+	.rld {
+		margin: 2.4em 0;
+		padding: 20px 20px 14px;
+		border: 1px solid var(--line);
+		border-radius: 8px;
+		background: #fff;
+		color: var(--ink);
+		font-size: 15px;
+		line-height: 1.5;
+	}
+	.rld-head { display: grid; gap: 12px; margin-bottom: 12px; }
+	.rld-eyebrow { font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.rld-seg { display: inline-flex; flex-wrap: wrap; justify-self: start; border: 1px solid var(--line-strong); border-radius: 8px; overflow: hidden; }
+	.rld-seg button { font: 500 12px/1.2 var(--font-mono); border: 0; border-right: 1px solid var(--line-strong); background: transparent; color: var(--ink-soft); padding: 8px 12px; cursor: pointer; }
+	.rld-seg button:last-child { border-right: 0; }
+	.rld-seg button[aria-pressed='true'] { background: var(--ink); color: var(--paper); }
+	.rld-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-bottom: 8px; font-size: 12.5px; color: var(--ink-soft); }
+	.rld-legend span { display: inline-flex; align-items: center; gap: 6px; }
+	.rld-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+	.rld-panel { position: relative; min-width: 0; border-radius: 6px; outline: none; }
+	.rld-panel:focus-visible { box-shadow: 0 0 0 2px var(--ink); }
+	.rld-title { margin: 6px 0 0 8px; font-size: 13px; font-weight: 700; }
+	.rld-panel svg { display: block; width: 100%; height: auto; overflow: visible; }
+	.rld-grid-line { stroke: #e6eae8; stroke-width: 1; }
+	.rld-tick { fill: var(--muted); font: 400 10px var(--font-mono); }
+	.rld-end { fill: var(--ink); font: 500 10.5px var(--font-sans); }
+	.rld-cross { stroke: var(--ink-soft); stroke-width: 1; stroke-dasharray: 2 2; pointer-events: none; }
+	.rld-hit { cursor: crosshair; }
+	.rld-tip { position: absolute; top: 28px; z-index: 2; min-width: 112px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: #fff; box-shadow: 0 4px 14px rgb(0 0 0 / 0.1); font-size: 12px; line-height: 1.45; pointer-events: none; }
+	.rld-tip .s { color: var(--muted); font: 500 10.5px var(--font-mono); text-transform: uppercase; letter-spacing: 0.05em; }
+	.rld-tip .r { display: flex; align-items: center; gap: 6px; }
+	.rld-tip .r i { display: inline-block; width: 12px; height: 2px; }
+	.rld-tip .r b { font-variant-numeric: tabular-nums; }
+	.rld-tip .r span { color: var(--muted); }
+	.rld-note { margin: 8px 0 0; color: var(--muted); font-size: 13px; line-height: 1.55; }
+	@media (max-width: 760px) {
+		.rld-grid { grid-template-columns: minmax(0, 1fr); }
+	}
+	@media (max-width: 640px) {
+		.rld { padding: 14px 12px 12px; }
+	}
+</style>
+
+<script>
+	const X0 = 26, X1 = 174, W = 250;
+	for (const fig of document.querySelectorAll<HTMLElement>('[data-rl-drift]')) {
+		const data = JSON.parse(fig.querySelector('[data-rld-data]')!.textContent || '{}');
+		const colors: Record<string, string> = { none: '#257de0', sc: '#f47230', seqsc: '#00b894' };
+		const names: Record<string, string> = { none: 'none', sc: 'SC', seqsc: 'SeqSC' };
+		const buttons = fig.querySelectorAll<HTMLButtonElement>('[data-set-metric]');
+		buttons.forEach((btn) =>
+			btn.addEventListener('click', () => {
+				buttons.forEach((b) => b.setAttribute('aria-pressed', String(b === btn)));
+				fig.dataset.metric = btn.dataset.setMetric;
+				fig.querySelectorAll<HTMLElement>('[data-metric-panel]').forEach((p) => (p.hidden = p.dataset.metricPanel !== btn.dataset.setMetric));
+			}),
+		);
+		const fmt = (m: string, v: number) => (m === 'eval' || m === 'train' ? `${v.toFixed(1)}%` : m === 'w' ? v.toFixed(2) : v.toFixed(3));
+
+		fig.querySelectorAll<HTMLElement>('[data-metric-panel]').forEach((mp) => {
+			const metric = mp.dataset.metricPanel!;
+			mp.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
+				const runs: Record<string, [number, number][]> = data[metric][panel.dataset.panel!];
+				const steps = Object.values(runs)[0].map((p) => p[0]);
+				const svg = panel.querySelector('svg')!;
+				const cross = svg.querySelector<SVGLineElement>('.rld-cross')!;
+				const tip = panel.querySelector<HTMLElement>('.rld-tip')!;
+				let idx = -1;
+				const show = (i: number) => {
+					idx = Math.max(0, Math.min(steps.length - 1, i));
+					const step = steps[idx];
+					const x = X0 + (step / 199) * (X1 - X0);
+					cross.setAttribute('x1', String(x));
+					cross.setAttribute('x2', String(x));
+					cross.setAttribute('visibility', 'visible');
+					tip.replaceChildren();
+					const head = document.createElement('div');
+					head.className = 's';
+					head.textContent = `step ${step}`;
+					tip.append(head);
+					for (const [sid, pts] of Object.entries(runs)) {
+						const row = document.createElement('div');
+						row.className = 'r';
+						const key = document.createElement('i');
+						key.style.background = colors[sid];
+						const val = document.createElement('b');
+						val.textContent = fmt(metric, pts[idx][1]);
+						const name = document.createElement('span');
+						name.textContent = names[sid];
+						row.append(key, val, name);
+						tip.append(row);
+					}
+					tip.hidden = false;
+					const frac = x / W;
+					const px = frac * svg.clientWidth;
+					tip.style.left = px > svg.clientWidth * 0.55 ? `${px - tip.offsetWidth - 10}px` : `${px + 10}px`;
+				};
+				const hide = () => {
+					cross.setAttribute('visibility', 'hidden');
+					tip.hidden = true;
+				};
+				const nearest = (clientX: number) => {
+					const r = svg.getBoundingClientRect();
+					const vx = ((clientX - r.left) / r.width) * W;
+					const step = ((vx - X0) / (X1 - X0)) * 199;
+					let best = 0;
+					steps.forEach((s, i) => {
+						if (Math.abs(s - step) < Math.abs(steps[best] - step)) best = i;
+					});
+					return best;
+				};
+				svg.querySelector('.rld-hit')!.addEventListener('pointermove', (e) => show(nearest((e as PointerEvent).clientX)));
+				svg.querySelector('.rld-hit')!.addEventListener('pointerleave', hide);
+				panel.addEventListener('focus', () => show(idx < 0 ? steps.length - 1 : idx));
+				panel.addEventListener('blur', hide);
+				panel.addEventListener('keydown', (e) => {
+					const jump = metric === 'eval' ? 1 : 5;
+					if (e.key === 'ArrowRight') { show(idx + jump); e.preventDefault(); }
+					if (e.key === 'ArrowLeft') { show(idx - jump); e.preventDefault(); }
+				});
+			});
+		});
+	}
+</script>
