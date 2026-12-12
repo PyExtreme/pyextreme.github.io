@@ -46,18 +46,21 @@ const areas = [
 	},
 	{
 		title: 'LLM inference and serving',
-		text: 'Startup and teardown correctness, streaming lifecycles, and resource ownership inside production inference servers.',
+		text: 'Memory-safety bounds in KV-cache transfer, batch-invariant kernels, startup and teardown correctness, and error handling inside production inference servers.',
 		evidence: [
-			{ label: 'vLLM #57650', href: '/open-source/vllm-57650/' },
+			{ label: 'NIXL #2520', href: '/open-source/nixl-2520/' },
+			{ label: 'SGLang #56201', href: '/open-source/sglang-56201/' },
 			{ label: 'llm-d-inference-sim #801', href: '/open-source/llm-d-inference-sim-801/' },
 		],
 	},
 	{
-		title: 'Request routing and infrastructure',
-		text: 'Flow control, prefill/decode disaggregation, cache-aware routing, and admission feedback in LLM gateways.',
+		title: 'Request routing and AI gateways',
+		text: 'Cross-pool failover, prefix-cache-aware routing, prefill/decode disaggregation and agent session placement in LLM routers, plus guardrails and spend budgets in AI gateways.',
 		evidence: [
-			{ label: 'llm-d-router #2488', href: '/open-source/llm-d-router-2488/' },
-			{ label: 'vLLM Router #299', href: '/open-source/vllm-router-299/' },
+			{ label: 'Dynamo #18073', href: '/open-source/dynamo-18073/' },
+			{ label: 'llm-d-router #4331', href: '/open-source/llm-d-router-4331/' },
+			{ label: 'LiteLLM #50898', href: '/open-source/litellm-50898/' },
+			{ label: 'Semantic Router #8168', href: '/open-source/semantic-router-8168/' },
 		],
 	},
 	{
@@ -77,7 +80,7 @@ const areas = [
 				<p class="hero-description">
 					I design, build and operate AI products across the whole stack: agents and retrieval, the evaluation that decides
 					what ships, and the serving and infrastructure underneath. Recent work: a live market-intelligence product, a
-					retrieval platform over SEC filings, and upstream fixes in vLLM, llm-d and NVIDIA Dynamo.
+					retrieval platform over SEC filings, and upstream fixes across vLLM, SGLang, NVIDIA Dynamo, llm-d and LiteLLM.
 				</p>
 				<div class="btn-row">
 					<a class="btn btn-primary" href="/projects/">See the work</a>
