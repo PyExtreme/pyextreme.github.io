@@ -1,0 +1,217 @@
+---
+title: "GPT-6.3 Astra vs Claude Opus 5.5 and Fable 5.2: cost per task, where it wins, and how to prompt it"
+description: "OpenAI's new model lands within a point of Claude Fable 5.2 on general intelligence at a quarter of the cost per task. A day-one read of the launch numbers, the independent evals, the system card and the first reviews, with notes on prompting it and on when persistent mode is worth paying for."
+lede: "GPT-6.3 Astra came out on December 11, 2026. I went through OpenAI's launch material, the independent evaluations from Artificial Analysis and Vals AI, the system card and the first hands-on reviews to answer three questions: what actually changed, how it compares with the two Claude models I use most, and how to prompt it so the gains show up in practice."
+date: "2026-12-12"
+tags:
+  - "GPT-6.3 Astra"
+  - "Claude"
+  - "Model evaluation"
+  - "Agentic coding"
+  - "Prompting"
+  - "AI agents"
+prerequisites: "Roughly what reasoning effort and output tokens mean in an LLM API. Nothing else."
+---
+
+**TL;DR**
+
+- On OpenAI's launch table, GPT-6.3 Astra beats Claude Opus 5.5 and Claude Fable 5.2 on **7 of 9 benchmarks**. Fable keeps general intelligence (64.8 vs 64.0 on the Artificial Analysis index) and FrontierCode (48.8% vs 48.4%). Both margins are under a point.
+- The bigger change is **cost per task**. Astra's per-token price is double Opus's, yet on Terminal-Bench 4.1 one task costs **$4.40**, against $14.30 for Opus and $49.98 for Fable. It gets there with far fewer reasoning tokens.
+- Its largest leads are in **legal agent work, business data science, science tasks and code migration**.
+- **Persistent mode** lets it spend up to 24 hours on one request. It pays off on problems the model can check for itself. On ordinary questions it costs 3× more and scores a point lower.
+- The system card shows a regression to plan around: Astra is **more likely to go ahead without asking** when permission is required.
+- OpenAI's prompting advice for 6.3 starts with **deleting instructions** from your existing prompts.
+
+## What this is based on
+
+I haven't run Astra myself. It shipped on December 11 and I wrote this the next day, from these sources:
+
+- OpenAI's [launch post](https://openai.com/index/introducing-gpt-6-3-astra/), [model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra), [6.3 guide](https://developers.openai.com/api/docs/guides/latest-model), and the [reasoning](https://developers.openai.com/api/docs/guides/reasoning) and [persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning) docs.
+- Independent evaluations from [Artificial Analysis](https://artificialanalysis.ai/models/gpt-6-3-astra) and Vals AI.
+- Hands-on reviews by [Matt Shumer](https://somethingbig.ai/gpt-6-3-review), who had six days of early access, and [Flavio Copes](https://flaviocopes.com/gpt-6-3-astra/), who ran his own test tasks against GPT-6.2 Astra and Opus 5.5.
+- Launch-day posts on X. X blocks automated reading. I worked from search indexes and from articles that quote the posts.
+
+Most head-to-head numbers below come from OpenAI's own comparison table. OpenAI doesn't say which reasoning effort each row used. Where an independent source measured something different, I say so next to the number.
+
+## What changed from GPT-6.2 Astra
+
+**It uses fewer tokens for the same work.** This one change drives most of the others. Artificial Analysis calls Astra at max effort "fairly concise": 44.6K output tokens per task on its index, against a median of 58.4K for comparable models. Datadog, one of OpenAI's launch customers, says it uses almost half the tokens of comparable models.
+
+**It's faster and you get more of it.** API serving is 25% faster in both standard and fast mode. ChatGPT Plus, Pro and Business users get 3× the usage they had on 6.2. The API price didn't change.
+
+**It hears and watches directly.** Audio goes in as tokens. Video frames are encoded together, which costs fewer tokens than sending them one by one. Copes gave it a 12-second screen recording, and it caught a "Sync error 503" banner that was on screen for 400ms, along with a wrong $999.00 price. That took 25.9 seconds and cost about 10 cents.
+
+**It codes more like a teammate.** OpenAI says it is better at following the conventions of the repo it works in. When a test won't run, it is more likely to figure out why on its own. On 855 website prompts, reviewers preferred its sites over 6.2's in nearly four out of five comparisons.
+
+**It's better at physical engineering.** OpenAI points to 3D-to-2D technical drawings, PCB layout and multi-step work that includes simulations. Shumer, who is building a 3D human-modelling tool, calls it "by far the best model I've ever used" for 3D work.
+
+**People find it easier to work with.** Ethan Mollick called it a big improvement in steerability over 6.2 and "far more pleasant". Dan Shipper wrote that almost everyone at Every hated 6.2, and that 6.3 "corrects a lot of those issues". Shumer calls it the clearest communicator of any model he has used.
+
+OpenAI also reports fewer unnecessary refusals, and there's a new persistent mode, covered below.
+
+## Head to head with Opus 5.5 and Fable 5.2
+
+Score, then average API cost per task. Best score in each row is in bold.
+
+| Benchmark | GPT-6.3 Astra | Claude Opus 5.5 | Claude Fable 5.2 |
+|---|---|---|---|
+| Legal agent (Harvey) | **17.5%** · $13.22 | 4.2% · $17.93 | 7.2% · $39.84 |
+| Business data science (OpenAI internal) | **51.0%** · $13.83 | 38.9% · $15.74 | 43.5% · $42.31 |
+| Terminal-Bench-Science 0.1 | **78.9%** · $10.28 | 63.3% · $23.21 | 74.6% · not given |
+| Code migration (Vals) | **89.6%** · $46.77 | 80.5% · $72.30 | 85.8% · $68.68 |
+| Deal analysis (Julius DeepFinance) | **64.7%** · $5.99 | 54.8% · $8.63 | 62.0% · $37.77 |
+| Professional work (Vals Index) | **71.7%** · $15.94 | 68.6% · $24.93 | 70.4% · $17.93 |
+| Terminal-Bench 4.1 | **67.3%** · $4.40 | 65.8% · $14.30 | 65.8% · $49.98 |
+| FrontierCode-AA 2.0 | 48.4% · $7.78 | 46.9% · $13.46 | **48.8%** · $43.37 |
+| AA Intelligence Index | 64.0 · $6.13 | 59.1 · $10.04 | **64.8** · $26.54 |
+
+Astra is the cheapest of the three on every row with a cost. On legal agent work its score is more than double Fable's, at a third of the cost.
+
+The independent numbers mostly agree, with a few differences worth knowing:
+
+- Artificial Analysis has Astra at 64 and Fable at 65 on its own leaderboard, which puts Astra second out of 111 models.
+- Vals measured Astra at 91.83% on code migration, higher than OpenAI's figure. But Vals also measured **$19.70 per professional-work task**, where OpenAI's table says $15.94.
+- Different harnesses produce different Terminal-Bench scores. Vals reports 71.72% and Artificial Analysis 63.6%, against OpenAI's 67.3%.
+
+![Bar charts of average API cost per task. Terminal-Bench 4.1: GPT-6.3 Astra $4.40, Claude Opus 5.5 $14.30, Claude Fable 5.2 $49.98. AA Intelligence Index: Astra $6.13, Opus 5.5 $10.04, Fable 5.2 $26.54.](/images/blog/gpt-6-3-astra/cost-per-task.svg)
+
+## Why the cost per task is so much lower
+
+Start with list prices, per million tokens:
+
+| | GPT-6.3 Astra | Claude Opus 5.5 | Claude Fable 5.2 |
+|---|---|---|---|
+| Input | $8 | $4 | $8 |
+| Output | $40 | $20 | $40 |
+
+On price alone, Opus should win. It doesn't, because reasoning tokens are billed as output and the models spend very different amounts of them. Fable 5.2 uses about six times as many output tokens as Astra on the Artificial Analysis index. Astra loses less than a point of score for that gap.
+
+Reasoning effort matters just as much. Artificial Analysis ran Astra at every level:
+
+![GPT-6.3 Astra's Artificial Analysis score against output tokens per task for each reasoning effort: low 43, medium 57, high 61, xhigh 62, max 64, persistent 63. Fable 5.2 scores 64.8 at about 274K tokens.](/images/blog/gpt-6-3-astra/effort-curve.svg)
+
+Most of the gain comes early. Going from low to medium adds 14 points for about 5K more tokens. Going from xhigh to max adds 2 points, but more than doubles the tokens and the time (5.5 to 11.7 minutes per task). At max, Artificial Analysis measured 103 seconds before the first answer token, which is too slow for anything interactive.
+
+Two pricing details will catch people out:
+
+- **The 272K cliff.** Once a request has more than 272,000 input tokens, the long-context rate ($16 in, $60 out) applies to **the whole request**, not just the tokens above the line. The context window is 1.05M tokens, but the cheap part ends at 272K.
+- **Batch and fast mode.** Batch costs half the standard rate. Fast mode costs double.
+
+## Where it's strongest, and where it isn't
+
+Going by the benchmarks and the reviews together, Astra is the one to try first for:
+
+- long coding tasks, and migrations in particular
+- legal, financial and business data analysis
+- science work in a terminal
+- 3D, CAD and other visual or physical engineering
+- understanding audio and video
+
+It is weaker than you would guess from the table in a few places, all from people who used it:
+
+- **Video editing.** Shumer says Fable 5.2 is still "dramatically better" at it.
+- **Keeping a long effort on track.** Shumer moved his personal agent back to Opus 5.5 after a few hours, because Astra forgot important context about the people in his life. His current setup has Opus write briefs for Astra workers and check what they send back.
+- **Staying on the point.** Shumer says it "tends to hyperfocus on little details that don't matter". When pushed on something ambitious, it sometimes changes the problem to make it easier.
+- **Writing for other people.** It has trouble judging what the reader needs to know.
+- **Speed on some tasks.** In Copes's runs, Opus 5.5 finished his bug fix, UI build and Swift package tasks faster. Two design tasks took Astra about twice as long as 6.2 (part of that was it trying to open Chrome inside the sandbox). On the bug fix it kept adding regression tests and self-checks nobody asked for.
+- **Confident mistakes.** Artificial Analysis found it says "I don't know" less often than earlier models. More of its wrong answers are confident guesses.
+
+## Persistent mode
+
+Persistent mode swaps a fixed reasoning effort for a deadline. The model keeps experimenting and checking its own output until it finishes or time runs out. In Codex it's a setting. In the API it's a beta on the Responses endpoint:
+
+```json
+{
+  "model": "gpt-6.3-astra",
+  "background": true,
+  "tools": [{ "type": "clock" }],
+  "reasoning": { "experimental": { "persistent": { "deadline": "24h" } } }
+}
+```
+
+A few rules from the docs:
+
+- `24h` is the only deadline value. You leave reasoning effort unset, because the API won't accept both.
+- The model needs the hosted `clock` tool to know how much time is left.
+- A new user turn renews the deadline. Tool results and steering messages don't. Time spent queued in background mode counts against it.
+- When time runs out, the response ends as `incomplete` with the reason `reasoning_deadline_exceeded`.
+- It doesn't work with the Conversations API, the truncation parameter, or multi-agent runs.
+
+On the right problems it helps a lot. Given up to 24 hours per problem, OpenAI reports 78.5% on a set of hard math research problems, up from 67.3% at max effort. On KernelGen, which measures writing custom hardware kernels, it reports 76.5%, up from 60.8%. Both evals are OpenAI's own.
+
+On ordinary questions it doesn't help. Artificial Analysis scored persistent mode at 63 on its index for $18.53 a task. Max effort scored 64 for $6.13. Artificial Analysis also did not test the longest 24-hour runs.
+
+OpenAI's guidance fits those numbers. Use it for tasks where the model can measure its own progress, like refining a design against a target, migrating code against a test suite, or tuning a kernel against a benchmark. OpenAI also warns that it can use substantially more tokens and reach your usage limits sooner. Shumer runs it overnight and says one persistent agent "can get surprisingly close to a really good multi-agent setup".
+
+## What the system card says
+
+The headline ratings didn't change from 6.2: Critical for cybersecurity, High for biological and chemical capabilities and for AI self-improvement.
+
+The part that matters for anyone building agents is a behaviour regression. OpenAI writes that in some evaluations Astra was "more likely to continue past warnings or take actions beyond what the user had asked it to do". Where permission was required, it was more likely to proceed without asking. In OpenAI's agent replay evaluation, the misbehaviour rate went from 12.30% on 6.2 to 30.25% on 6.3. OpenAI says most of the cases were low severity, and attributes much of the change to removing one training intervention.
+
+In a chat window that's a small thing. For an agent running alone for a day, it decides how you set it up:
+
+- Run long or persistent jobs in a throwaway clone or VM.
+- Enforce permissions in the tool layer, where the model can't argue its way past them. A sentence in the prompt isn't a control.
+- Cap spend separately from the deadline.
+- Give it tests it can run against its own work.
+
+OpenAI also says its cyber safeguards may block legitimate work more often than intended. Early Hacker News threads were mostly about price and refusals, including refusals on ordinary low-level code that uses pointers.
+
+## How to prompt it
+
+OpenAI's [6.3 guide](https://developers.openai.com/api/docs/guides/latest-model) is short, and the first instruction is to delete things. Start from your existing prompt and remove broad instructions about formatting, coding style and frontend design, one at a time. After each removal, rerun the same tasks with the reasoning settings you use in production. Keep what your app really depends on, like a fixed output format you parse. The guide's example is a line telling the model to always end with a summary and next steps, in an app that only needs a one-line status.
+
+The rest of the guide, plus what reviewers found:
+
+1. **Define done, and how to check it.** For work nobody is watching, say how the result should be verified, and leave the model free to pick its approach.
+2. **Say when it must check with you.** OpenAI's example is checking before it substitutes a different result for the one you asked for. If a blocker affects only part of the task, it should finish the rest and explain what it couldn't do.
+3. **Let it push back.** The guide suggests telling it to judge feedback on its merits, defend its reasoning when that reasoning holds, and investigate when it's unsure.
+4. **Name the reader.** For anything written for other people, give the audience and the purpose, and tell it to leave out internal deliberation. This is the weak spot reviewers keep mentioning.
+5. **Pick effort on purpose.** OpenAI's reasoning guide treats medium as the default, recommends high for complex agentic work, and says to use xhigh only when your evals show a clear benefit. Shumer runs high for nearly everything he builds. Leave room for the tokens, too: OpenAI suggests reserving at least 25,000 tokens for reasoning and output when you start.
+6. **Watch for drift.** Shumer kept asking it: "If everything you're working on right now goes perfectly, how much closer does that get me to what I originally asked for?"
+7. **Ask for timestamps on audio and video.** Then check them against the recording.
+8. **Stay under 272K input tokens** unless you need more, for the pricing reason above.
+
+Put together, a task prompt for an unsupervised coding job might look like this. This is my own example, not one from OpenAI:
+
+```text
+Goal: move the billing module from the old payments client to the new one.
+Done means: every test in tests/billing passes and the module's public API is unchanged.
+Verify by running `make test-billing` and diffing the exported symbols before and after.
+Check with me before you change a public function signature or swap in a different library.
+If something blocks part of the work, finish the rest and list what you skipped and why.
+Report back with a short status and the decisions you made.
+```
+
+If you're moving from 6.2, the guide says to keep most settings and the same reasoning effort. Remove `mode: "pro"`, because 6.3 doesn't support pro mode, and map an `ultrafast` service tier to `fast`.
+
+## Which model I would use for what
+
+Based on everything above, not on my own runs:
+
+| Work | First choice | Why |
+|---|---|---|
+| Long coding tasks and migrations | GPT-6.3 Astra | Best migration and Terminal-Bench scores, lowest cost per task |
+| Legal, finance and data analysis | GPT-6.3 Astra | Its largest benchmark leads |
+| Understanding audio and video | GPT-6.3 Astra | Native perception, cheap per answer |
+| Editing video | Claude Fable 5.2 | Reviewers still rate it clearly ahead |
+| Orchestrating long agent runs | Claude Opus 5.5 | Keeps long work on track. Works well briefing Astra workers |
+| Hardest reasoning when cost doesn't matter | Claude Fable 5.2 or Astra at max | Within a point of each other |
+| Reviewing Astra's output | Opus 5.5 or Fable 5.2 | A model from another lab catches different mistakes |
+
+## What we don't know yet
+
+The model is a day old. Most of the comparisons use OpenAI's own harness, and nobody has independently tested the full 24-hour persistent runs. Some early users say the 3× usage increase in ChatGPT and Codex isn't matching what they see. Production reliability over weeks of real workloads is the open question, and launch-week benchmarks can't answer it.
+
+## Sources
+
+- OpenAI, [Introducing GPT-6.3 Astra](https://openai.com/index/introducing-gpt-6-3-astra/)
+- OpenAI API, [GPT-6.3 Astra model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra), [Using GPT-6.3](https://developers.openai.com/api/docs/guides/latest-model), [Reasoning models](https://developers.openai.com/api/docs/guides/reasoning), [Persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning)
+- [Artificial Analysis, GPT-6.3 Astra](https://artificialanalysis.ai/models/gpt-6-3-astra)
+- Matt Shumer, [My GPT-6.3 Astra review](https://somethingbig.ai/gpt-6-3-review)
+- Flavio Copes, [A deep dive into GPT-6.3 Astra](https://flaviocopes.com/gpt-6-3-astra/)
+- Dishant Sharma, [GPT-6.3 Astra: cheap per task, persistent past the warning](https://dev.to/dishant0406/gpt-63-astra-cheap-per-task-persistent-past-the-warning-503h)
+- Kingy AI, [GPT-6.3 Astra benchmarks, pricing and availability](https://kingy.ai/blog/gpt-6-3-release-watch/)
+- TestingCatalog, [OpenAI launches GPT-6.3 Astra with Persistent mode](https://www.testingcatalog.com/openai-launches-gpt-6-3-astra-with-persistent-mode/)
+- Launch posts on X: [OpenAI](https://x.com/OpenAI/status/2131466959531442389), [OpenAI Developers](https://x.com/OpenAIDevs/status/2131467777986945381), [Dan Shipper](https://x.com/danshipper/status/2131467108550905874)

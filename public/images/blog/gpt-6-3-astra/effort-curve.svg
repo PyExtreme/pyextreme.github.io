@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 400" width="820" height="400" role="img" aria-labelledby="t2">
+<title id="t2">Artificial Analysis Intelligence Index score against output tokens per task for GPT-6.3 Astra at each effort level: low 43 at 3.1K tokens, medium 57 at 7.9K, high 61 at 14K, xhigh 62 at 20.2K, max 64 at 44.6K, persistent 63 at 83.5K. Claude Fable 5.2 scores 64.8 at about 274K tokens.</title>
+<rect x="0.5" y="0.5" width="819" height="399" rx="10" fill="#ffffff" stroke="#d9dfdc"/>
+<line x1="80" y1="278.2" x2="780" y2="278.2" stroke="#d9dfdc" stroke-width="1"/>
+<text x="70" y="282.2142857142857" font-size="11" fill="#5c6561" text-anchor="end" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">45</text>
+<line x1="80" y1="226.4" x2="780" y2="226.4" stroke="#d9dfdc" stroke-width="1"/>
+<text x="70" y="230.42857142857144" font-size="11" fill="#5c6561" text-anchor="end" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">50</text>
+<line x1="80" y1="174.6" x2="780" y2="174.6" stroke="#d9dfdc" stroke-width="1"/>
+<text x="70" y="178.64285714285714" font-size="11" fill="#5c6561" text-anchor="end" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">55</text>
+<line x1="80" y1="122.9" x2="780" y2="122.9" stroke="#d9dfdc" stroke-width="1"/>
+<text x="70" y="126.85714285714286" font-size="11" fill="#5c6561" text-anchor="end" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">60</text>
+<line x1="80" y1="71.1" x2="780" y2="71.1" stroke="#d9dfdc" stroke-width="1"/>
+<text x="70" y="75.07142857142856" font-size="11" fill="#5c6561" text-anchor="end" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">65</text>
+<line x1="133.6" y1="330" x2="133.6" y2="335" stroke="#5c6561"/>
+<text x="133.56900239077854" y="350" font-size="11" fill="#5c6561" text-anchor="middle" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">3K</text>
+<line x1="292.6" y1="330" x2="292.6" y2="335" stroke="#5c6561"/>
+<text x="292.6347783197966" y="350" font-size="11" fill="#5c6561" text-anchor="middle" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">10K</text>
+<line x1="437.8" y1="330" x2="437.8" y2="335" stroke="#5c6561"/>
+<text x="437.78059516404403" y="350" font-size="11" fill="#5c6561" text-anchor="middle" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">30K</text>
+<line x1="596.8" y1="330" x2="596.8" y2="335" stroke="#5c6561"/>
+<text x="596.8463710930621" y="350" font-size="11" fill="#5c6561" text-anchor="middle" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">100K</text>
+<line x1="742.0" y1="330" x2="742.0" y2="335" stroke="#5c6561"/>
+<text x="741.9921879373096" y="350" font-size="11" fill="#5c6561" text-anchor="middle" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">300K</text>
+<line x1="80" y1="330" x2="780" y2="330" stroke="#5c6561"/>
+<text x="430.0" y="374" font-size="12" fill="#5c6561" text-anchor="middle" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif">output tokens per task (log scale, includes reasoning)</text>
+<text x="28" y="26" font-size="12" fill="#5c6561" text-anchor="start" font-weight="400" font-family="Manrope, system-ui, -apple-system, Segoe UI, sans-serif">AA Intelligence Index score</text>
+<path d="M139.2,298.9 L262.2,153.9 L337.1,112.5 L385.5,102.1 L490.2,81.4" fill="none" stroke="#8fae1c" stroke-width="2"/>
+<circle cx="139.2" cy="298.9" r="7" fill="#d6ef62" stroke="#8fae1c" stroke-width="1.5"/>
+<text x="150.1735177613088" y="315.92857142857144" font-size="11" fill="#17211f" text-anchor="start" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">low · 43 · 0.9 min</text>
+<circle cx="262.2" cy="153.9" r="7" fill="#d6ef62" stroke="#8fae1c" stroke-width="1.5"/>
+<text x="273.15901379991806" y="170.92857142857144" font-size="11" fill="#17211f" text-anchor="start" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">medium · 57 · 2.2 min</text>
+<circle cx="337.1" cy="112.5" r="7" fill="#d6ef62" stroke="#8fae1c" stroke-width="1.5"/>
+<text x="348.088620802302" y="129.5" font-size="11" fill="#17211f" text-anchor="start" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">high · 61 · 4.0 min</text>
+<circle cx="385.5" cy="102.1" r="7" fill="#d6ef62" stroke="#8fae1c" stroke-width="1.5"/>
+<text x="396.5262047746517" y="119.14285714285714" font-size="11" fill="#17211f" text-anchor="start" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">xhigh · 62 · 5.5 min</text>
+<circle cx="490.2" cy="81.4" r="7" fill="#d6ef62" stroke="#8fae1c" stroke-width="1.5"/>
+<text x="478.16996993182056" y="69.42857142857144" font-size="11" fill="#17211f" text-anchor="end" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">max · 64 · 11.7 min</text>
+<line x1="490.2" y1="81.4" x2="573.0" y2="91.8" stroke="#8fae1c" stroke-width="1.5" stroke-dasharray="4 3"/>
+<circle cx="573.0" cy="91.8" r="7" fill="#ffffff" stroke="#8fae1c" stroke-width="2"/>
+<text x="583.0224890642405" y="109.7857142857143" font-size="11" fill="#17211f" text-anchor="start" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">persistent · 63</text>
+<rect x="723.0" y="66.1" width="14" height="14" rx="2" fill="#b4bdb8" stroke="#5c6561"/>
+<text x="730.0151670460457" y="59.14285714285717" font-size="11" fill="#17211f" text-anchor="end" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">Fable 5.2 · 64.8</text>
+<text x="780" y="318" font-size="11" fill="#5c6561" text-anchor="end" font-weight="400" font-family="DM Mono, ui-monospace, Menlo, monospace">Source: Artificial Analysis</text>
+</svg>
