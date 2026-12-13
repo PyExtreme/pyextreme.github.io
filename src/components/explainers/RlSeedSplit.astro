@@ -1,0 +1,184 @@
+---
+// GSPO under the same injected drift with two seeds: eval accuracy and answer length side by side.
+// Seed 1 of GSPO+SeqSC stopped at step 124 when the GPU budget ran out.
+import runs from '../../data/blog/rl-drift-seed1.json';
+
+type Run = { eval: [number, number][]; len: number[] };
+const data = runs as Record<string, Run>;
+
+const series = [
+	{ id: 'gspo_sc', label: 'GSPO + SC, seed 0', short: 'SC s0', color: '#f47230', dash: '5 4', marker: 'square' },
+	{ id: 'gspo_sc_s1', label: 'GSPO + SC, seed 1', short: 'SC s1', color: '#f47230', dash: '', marker: 'square' },
+	{ id: 'gspo_seqsc_s1', label: 'GSPO + SeqSC, seed 1 (stopped at step 124)', short: 'SeqSC s1', color: '#00b894', dash: '', marker: 'diamond' },
+] as const;
+const panels = [
+	{ id: 'eval', label: 'Eval accuracy (%)', min: 0, max: 60, ticks: [0, 20, 40, 60] },
+	{ id: 'len', label: 'Answer length (tokens, 10-step avg)', min: 0, max: 400, ticks: [0, 100, 200, 300, 400] },
+] as const;
+
+const W = 330, H = 210, X0 = 34, X1 = 252, Y0 = 14, Y1 = 180;
+const sx = (s: number) => X0 + (s / 199) * (X1 - X0);
+const pts = (r: Run, m: string): [number, number][] => (m === 'eval' ? r.eval : r.len.map((v, i) => [i, v]));
+const fmt = (m: string, v: number) => (m === 'eval' ? `${v.toFixed(1)}%` : `${Math.round(v)}`);
+
+const charts = panels.map((p) => {
+	const sy = (v: number) => Y1 - ((v - p.min) / (p.max - p.min)) * (Y1 - Y0);
+	const lines = series.map((s) => {
+		const ps = pts(data[s.id], p.id);
+		const last = ps[ps.length - 1];
+		return { ...s, ps, d: ps.map(([x, y], i) => `${i ? 'L' : 'M'}${sx(x).toFixed(1)} ${sy(y).toFixed(1)}`).join(' '), endX: sx(last[0]), endY: sy(last[1]), text: `${s.short} ${fmt(p.id, last[1])}` };
+	});
+	const order = [...lines].sort((a, b) => a.endY - b.endY);
+	let prev = -Infinity;
+	const ly = new Map<string, number>();
+	for (const l of order) {
+		const y = Math.max(l.endY, prev + 13);
+		ly.set(l.id, y);
+		prev = y;
+	}
+	return { ...p, sy, lines: lines.map((l) => ({ ...l, labelY: ly.get(l.id)! })) };
+});
+const clientData = Object.fromEntries(panels.map((p) => [p.id, Object.fromEntries(series.map((s) => [s.id, pts(data[s.id], p.id)]))]));
+---
+
+<figure class="rss theme-light" data-rl-seed>
+	<figcaption class="rss-eyebrow">Interactive · GSPO under the same drift, two seeds</figcaption>
+	<div class="rss-legend">
+		{series.map((s) => (
+			<span>
+				<svg width="26" height="12" aria-hidden="true"><line x1="1" y1="6" x2="25" y2="6" stroke={s.color} stroke-width="2" stroke-dasharray={s.dash || undefined} /></svg>
+				{s.label}
+			</span>
+		))}
+	</div>
+	<div class="rss-grid">
+		{charts.map((c) => (
+			<div class="rss-panel" data-panel={c.id} tabindex="0" aria-label={`${c.label}. Use left and right arrow keys to read values.`}>
+				<div class="rss-title">{c.label}</div>
+				<svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${c.label} by training step: ${c.lines.map((l) => l.text).join(', ')} at each run's last step`}>
+					{c.ticks.map((t) => (
+						<g>
+							<line x1={X0} x2={X1} y1={c.sy(t)} y2={c.sy(t)} class="rss-gridline" />
+							<text x={X0 - 6} y={c.sy(t) + 3.5} class="rss-tick" text-anchor="end">{t}</text>
+						</g>
+					))}
+					{[0, 100, 200].map((s) => <text x={sx(Math.min(s, 199))} y={H - 12} class="rss-tick" text-anchor="middle">{s}</text>)}
+					<text x={(X0 + X1) / 2} y={H} class="rss-tick" text-anchor="middle">training step</text>
+					{c.lines.map((l) => (
+						<g>
+							<path d={l.d} fill="none" stroke={l.color} stroke-width="2" stroke-dasharray={l.dash || undefined} stroke-linejoin="round" />
+							{c.id === 'eval' && l.ps.map(([x, y]) => (l.marker === 'square'
+								? <rect x={sx(x) - 3.6} y={c.sy(y) - 3.6} width="7.2" height="7.2" rx="1" fill={l.color} stroke="#fff" stroke-width="1.5" />
+								: <path d={`M${sx(x)} ${c.sy(y) - 4.8} l4.8 4.8 l-4.8 4.8 l-4.8 -4.8 z`} fill={l.color} stroke="#fff" stroke-width="1.5" />))}
+							<text x={l.endX + 8} y={l.labelY + 3.5} class="rss-end">{l.text}</text>
+						</g>
+					))}
+					<line class="rss-cross" x1="0" x2="0" y1={Y0} y2={Y1} visibility="hidden" />
+					<rect class="rss-hit" x={X0 - 6} y={Y0 - 8} width={X1 - X0 + 12} height={Y1 - Y0 + 16} fill="transparent" />
+				</svg>
+				<div class="rss-tip" hidden></div>
+			</div>
+		))}
+	</div>
+	<p class="rss-note">Same method, same injected drift, same eval set; only the seed differs. Seed 1 of GSPO + SC switched to long worked answers within its first 12 steps. GSPO + SeqSC seed 1 stayed short for about 110 steps and its answers had started to grow when the GPU budget ran out.</p>
+	<script type="application/json" data-rss-data set:html={JSON.stringify(clientData)} />
+</figure>
+
+<style is:global>
+	.rss { margin: 2.4em 0; padding: 20px 20px 14px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 15px; line-height: 1.5; }
+	.rss-eyebrow { display: block; margin-bottom: 10px; font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.rss-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-bottom: 6px; font-size: 12.5px; color: var(--ink-soft); }
+	.rss-legend span { display: inline-flex; align-items: center; gap: 6px; }
+	.rss-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+	.rss-panel { position: relative; min-width: 0; border-radius: 6px; outline: none; }
+	.rss-panel:focus-visible { box-shadow: 0 0 0 2px var(--ink); }
+	.rss-title { margin: 6px 0 0 8px; font-size: 13px; font-weight: 700; }
+	.rss-panel svg { display: block; width: 100%; height: auto; overflow: visible; }
+	.rss-gridline { stroke: #e6eae8; stroke-width: 1; }
+	.rss-tick { fill: var(--muted); font: 400 10px var(--font-mono); }
+	.rss-end { fill: var(--ink); font: 500 10.5px var(--font-sans); }
+	.rss-cross { stroke: var(--ink-soft); stroke-width: 1; stroke-dasharray: 2 2; pointer-events: none; }
+	.rss-hit { cursor: crosshair; }
+	.rss-tip { position: absolute; top: 28px; z-index: 2; min-width: 130px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: #fff; box-shadow: 0 4px 14px rgb(0 0 0 / 0.1); font-size: 12px; line-height: 1.45; pointer-events: none; }
+	.rss-tip .s { color: var(--muted); font: 500 10.5px var(--font-mono); text-transform: uppercase; letter-spacing: 0.05em; }
+	.rss-tip .r { display: flex; align-items: center; gap: 6px; }
+	.rss-tip .r i { display: inline-block; width: 12px; height: 0; border-top: 2px solid; }
+	.rss-tip .r b { font-variant-numeric: tabular-nums; }
+	.rss-tip .r span { color: var(--muted); }
+	.rss-note { margin: 8px 0 0; color: var(--muted); font-size: 13px; line-height: 1.55; }
+	@media (max-width: 760px) { .rss-grid { grid-template-columns: minmax(0, 1fr); } }
+	@media (max-width: 640px) { .rss { padding: 14px 12px 12px; } }
+</style>
+
+<script>
+	const X0 = 34, X1 = 252, W = 330;
+	const meta: Record<string, { color: string; dash: boolean; name: string }> = {
+		gspo_sc: { color: '#f47230', dash: true, name: 'SC, seed 0' },
+		gspo_sc_s1: { color: '#f47230', dash: false, name: 'SC, seed 1' },
+		gspo_seqsc_s1: { color: '#00b894', dash: false, name: 'SeqSC, seed 1' },
+	};
+	for (const fig of document.querySelectorAll<HTMLElement>('[data-rl-seed]')) {
+		const data = JSON.parse(fig.querySelector('[data-rss-data]')!.textContent || '{}');
+		fig.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
+			const metric = panel.dataset.panel!;
+			const runs: Record<string, [number, number][]> = data[metric];
+			const steps = [...new Set(Object.values(runs).flatMap((r) => r.map((p) => p[0])))].sort((a, b) => a - b);
+			const svg = panel.querySelector('svg')!;
+			const cross = svg.querySelector<SVGLineElement>('.rss-cross')!;
+			const tip = panel.querySelector<HTMLElement>('.rss-tip')!;
+			let idx = -1;
+			const show = (i: number) => {
+				idx = Math.max(0, Math.min(steps.length - 1, i));
+				const step = steps[idx];
+				const x = X0 + (step / 199) * (X1 - X0);
+				cross.setAttribute('x1', String(x));
+				cross.setAttribute('x2', String(x));
+				cross.setAttribute('visibility', 'visible');
+				tip.replaceChildren();
+				const head = document.createElement('div');
+				head.className = 's';
+				head.textContent = `step ${step}`;
+				tip.append(head);
+				for (const [id, ps] of Object.entries(runs)) {
+					const hit = ps.find((p) => p[0] === step);
+					const row = document.createElement('div');
+					row.className = 'r';
+					const key = document.createElement('i');
+					key.style.borderTopColor = meta[id].color;
+					if (meta[id].dash) key.style.borderTopStyle = 'dashed';
+					const val = document.createElement('b');
+					val.textContent = hit ? (metric === 'eval' ? `${hit[1].toFixed(1)}%` : `${Math.round(hit[1])}`) : 'n/a';
+					const name = document.createElement('span');
+					name.textContent = meta[id].name;
+					row.append(key, val, name);
+					tip.append(row);
+				}
+				tip.hidden = false;
+				const px = (x / W) * svg.clientWidth;
+				tip.style.left = px > svg.clientWidth * 0.5 ? `${px - tip.offsetWidth - 10}px` : `${px + 10}px`;
+			};
+			const hide = () => {
+				cross.setAttribute('visibility', 'hidden');
+				tip.hidden = true;
+			};
+			const hit = svg.querySelector('.rss-hit')!;
+			hit.addEventListener('pointermove', (e) => {
+				const r = svg.getBoundingClientRect();
+				const step = ((((e as PointerEvent).clientX - r.left) / r.width) * W - X0) / (X1 - X0) * 199;
+				let best = 0;
+				steps.forEach((s, i) => {
+					if (Math.abs(s - step) < Math.abs(steps[best] - step)) best = i;
+				});
+				show(best);
+			});
+			hit.addEventListener('pointerleave', hide);
+			panel.addEventListener('focus', () => show(idx < 0 ? steps.length - 1 : idx));
+			panel.addEventListener('blur', hide);
+			panel.addEventListener('keydown', (e) => {
+				const jump = metric === 'eval' ? 1 : 5;
+				if (e.key === 'ArrowRight') { show(idx + jump); e.preventDefault(); }
+				if (e.key === 'ArrowLeft') { show(idx - jump); e.preventDefault(); }
+			});
+		});
+	}
+</script>

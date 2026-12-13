@@ -3,6 +3,7 @@ title: "When the sampler and the trainer disagree: drift in RL post-training, me
 description: "RL fine-tuning samples with vLLM and trains with PyTorch, and the two never compute quite the same probabilities. I built GRPO-style RL on Qwen3-0.6B with five off-policy corrections, implemented the new SeqSC centering from its equations, and measured how much drift real stacks have and what it does to training."
 lede: "Modern RL post-training uses two engines: a fast inference engine to generate samples and a training engine to compute gradients. They load the same weights but disagree slightly on every probability, so the model is trained on samples from a policy that is not quite itself. This post explains where that drift comes from, why it can quietly stop learning, how the corrections work, and what happened when I tested them on one GPU."
 date: "2026-12-12"
+updated: "2026-12-13"
 tags:
   - "Reinforcement learning"
   - "GRPO"
@@ -14,6 +15,7 @@ prerequisites: "How a language model assigns a log-probability to each token it 
 ---
 
 import RlDriftCurves from '../../components/explainers/RlDriftCurves.astro';
+import RlSeedSplit from '../../components/explainers/RlSeedSplit.astro';
 
 **TL;DR**
 
@@ -22,9 +24,9 @@ import RlDriftCurves from '../../components/explainers/RlDriftCurves.astro';
 - At that level, **uncorrected GSPO collapsed and never recovered.** Training accuracy fell from 12% to 3%. It did not blow up. It went quiet, and nothing in the loss or gradients looked alarming.
 - Every corrected run kept learning. The new **SeqSC** correction beat the older token-level centering for GSPO (**19.9% vs 16.0%**) and Seq-TIS (**20.7% vs 17.6%**), and lost for TOPR (19.5% vs 21.5%).
 - The reason shows in the logs: the older method was **throwing away signal**. It masked up to 17% of samples, or kept only 38% of each sample's weight. SeqSC kept 97 to 99%.
-- **Caveat up front:** these runs use one seed each. Each SeqSC-vs-SC gap is about one standard error, and only the GSPO gap holds at every checkpoint.
+- **The biggest caveat came from a second seed.** With seed 1, GSPO + SC learned to write out its reasoning and reached **55.1%** eval instead of 16.0%. Whether a run makes that switch moves accuracy by about 35 points, ten times any SeqSC-vs-SC gap. So the comparison above holds only for short answers, and each of its gaps is about one standard error.
 
-Everything here, including the failed runs, used about **$9 of spot GPU time** on one NVIDIA L4.
+Everything here, including the failed runs, used about **$13 of spot GPU time** on one NVIDIA L4.
 
 ## What you will learn
 
@@ -33,7 +35,8 @@ Everything here, including the failed runs, used about **$9 of spot GPU time** o
 3. How the standard corrections work (TIS, Seq-TIS, GSPO, TOPR) and what each one gives up.
 4. What "score centering" is, why the token-level version breaks for sequence-level weights, and how SeqSC fixes that.
 5. How to check a correction exactly on a toy model before spending GPU time on it.
-6. Four engineering mistakes that each cost me a GPU run, so they do not cost you one.
+6. Why a second random seed can matter more than the method you are testing.
+7. Four engineering mistakes that each cost me a GPU run, so they do not cost you one.
 
 As in my [previous post](/blog/looped-transformers-self-speculative-decoding/), I wrote a prediction down before each experiment and then explained the gap. Some of the predictions were wrong, and those are flagged.
 
@@ -197,9 +200,34 @@ Seq-TIS + SC is the clearest case. With p/q around 0.16 for a typical answer, th
 
 ### How much to believe this
 
-On 256 eval problems the standard error is about 2.4 points, so a 3 to 4 point gap between two runs is about one standard error of the difference. Each cell is one seed; the paper uses 10 to 80 runs per setting. The GSPO result is the strongest: SeqSC is ahead at every checkpoint from step 25 on, by 4 to 8 points after step 50. The other two are suggestive. More seeds come next, and I will update this post with them.
+On 256 eval problems the standard error is about 2.4 points, so a 3 to 4 point gap between two runs is about one standard error of the difference. Each cell is one seed; the paper uses 10 to 80 runs per setting. The GSPO result is the strongest: SeqSC is ahead at every checkpoint from step 25 on, by 4 to 8 points after step 50. The other two are suggestive. Then a second seed showed a bigger problem.
 
-## Part 5: four mistakes that each cost a GPU run
+## Part 5: a second seed changed the story
+
+I reran the SC and SeqSC pairs with a second seed. Seed 1 changes the problem order, the sampling and the noise draw; the eval set stays the same. The GPU budget ran out after two runs, both GSPO, and they changed how I read everything above.
+
+<RlSeedSplit />
+
+**GSPO + SC with seed 1 learned to show its work.** Between steps 6 and 12 its answers grew from about 30 tokens to several hundred: instead of guessing an expression, it started writing out the arithmetic step by step. Eval reached 38.7% by step 25 and finished at **55.1%**, more than three times any seed-0 run. Seed 0 of the identical configuration never made the switch and finished at 16.0%.
+
+Nothing about the method changed: same correction, same drift, same hyperparameters. Only the seed decided whether the model stumbled onto a better strategy early.
+
+**GSPO + SeqSC with seed 1** stayed short for about 110 steps and was at 20.7% eval at step 100, close to its seed-0 twin. In its last 15 steps before the budget cap, its answers grew from about 25 to about 95 tokens and 10% hit the length limit. It may have been starting the same switch; there is no way to tell.
+
+What this means:
+
+- **The regime a run lands in is worth about 35 points of accuracy**, ten times any SeqSC-vs-SC gap in Part 4. That comparison holds for the short-answer regime only, where all seven seed-0 runs happened to stay.
+- **This seed-1 pair cannot be compared.** The two runs spent most of their training in different regimes, so seed 1 says nothing about SeqSC versus SC.
+- **The long regime is where the paper expects SeqSC to matter most.** Long answers make sequence ratios far more extreme. In the long seed-1 run, GSPO masked 20 to 40% of negative answers, against 17% in the short runs.
+- **Long answers are also expensive.** Steps went from about 10 seconds to about 90, with 40 to 60% of answers running to the 512-token cap.
+
+### The fix, designed but not run
+
+The fix is to put every run in the same regime from step 0, by starting every answer with *"Let me try combinations step by step."* On the laptop, 16 sampled answers with this prefix had a median length of about 150 tokens and 7 were correct, against 1 correct with the plain prompt. Qwen3's built-in thinking mode was not an option: it overran 512 tokens on 15 of 16 answers.
+
+The plan is written and smoke-tested: SC versus SeqSC for GSPO, Seq-TIS and TOPR in the long regime, plus training under real FP8 weights and a sampler that lags the trainer. At about 80 seconds per step it needs about 25 L4-hours, roughly $19 of spot time, which is more than I budgeted for this project. So the project stops here, with the short-regime result and a clear statement of what it does not cover.
+
+## Part 6: four mistakes that each cost a GPU run
 
 **Padding with −inf is a trap.** vLLM sometimes returns fewer than 128 top log-probabilities. I padded the missing slots with −inf, and the centering term computed `q · log q`, which gave `0 · ∞ = NaN` on every step. A NaN guard skipped those updates, so no weights were corrupted, but the whole smoke run trained nothing. The fix is to treat non-finite slots as absent before any arithmetic, plus a regression test.
 
@@ -222,12 +250,14 @@ Answers are usually about 18 tokens long, so this almost never happened, until o
 3. **Collapse can be silent.** Track training accuracy and the share of all-wrong groups, not only loss and gradient norm.
 4. **A correction that masks or shrinks samples is paying for safety with signal.** Log how much it throws away. That number explained every result here.
 5. **Build an exact toy first.** It caught a 3× bias in a reasonable-looking method in two seconds, on a laptop.
+6. **Check that runs are in the same regime before comparing methods.** Plot answer length next to accuracy. A run that changed strategy is not comparable to one that did not, and a second seed is the cheapest way to find out whether that can happen.
 
 ## What is still open
 
-- **More seeds.** One seed per run makes these results directional, not conclusive.
+- **The long-answer comparison.** SC versus SeqSC with every run reasoning from step 0, as described in Part 5. This is the experiment that would test the paper's claim where it should matter most.
+- **More seeds.** One seed per comparison run makes these results directional, not conclusive.
 - **Real mismatch instead of injected noise.** Training under FP8 weights, an FP8 KV cache, or a sampler a few steps behind the trainer (asynchronous RL) is the experiment that answers the production question.
-- **Longer answers.** Qwen3-0.6B in non-thinking mode answers in about 18 tokens, and the paper allows 512. Longer answers make sequence ratios more extreme, which may be why my GSPO + SC masked 17% of negatives where the paper reports 99 to 100%. That explanation is untested.
+- **Longer answers.** Qwen3-0.6B in non-thinking mode answers in about 18 tokens, and the paper allows 512. Longer answers make sequence ratios more extreme, which may be why my GSPO + SC masked 17% of negatives where the paper reports 99 to 100%. The long seed-1 run masked 20 to 40%, which fits, but one run does not settle it.
 - **Longer runs.** The paper sees some collapses after 200 steps.
 - **Full int8.** My int8 quantizes weights only. The paper's also quantizes activations and the KV cache, which is why its KL (0.024) is 8× mine.
 
