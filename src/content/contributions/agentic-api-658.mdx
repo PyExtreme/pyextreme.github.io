@@ -1,0 +1,151 @@
+---
+title: "Adding Idempotency-Key support to Agentic API's Responses endpoint"
+description: "Opt-in Idempotency-Key handling for POST /v1/responses in Agentic API, so a client retry after a timeout returns the stored response instead of running inference again and saving a second turn."
+lede: "Agentic API ignored the Idempotency-Key header, so a client that retried POST /v1/responses after a timeout ran inference again and stored a second turn. The feature looks like a lookup table, but it touches the storage schema and the protected request path, has to hold up when several gateway instances race for one key, and depended on tenant and retention work that did not exist yet."
+project: "Agentic API"
+repository: "vllm-project/agentic-api"
+repositoryUrl: "https://github.com/vllm-project/agentic-api"
+issueNumber: "#658"
+contributionType: "Reliability feature"
+technicalArea: "LLM API gateway / request idempotency"
+status: "PR Open"
+prMerged: false
+date: "2026-12-09"
+complexity: "Hard"
+impact: 8
+issueUrl: "https://github.com/vllm-project/agentic-api/issues/658"
+prUrl: "https://github.com/vllm-project/agentic-api/pull/667"
+stack:
+  - "Rust"
+  - "axum"
+  - "sqlx"
+  - "PostgreSQL"
+  - "SQLite"
+highlight: "Made a retried Responses request return the first response instead of running inference twice"
+shortSummary: "Agentic API ran inference and stored a new turn on every retry of POST /v1/responses. I added opt-in Idempotency-Key support: a new idempotency_keys table claimed under a renewable lease before inference, replay of the stored response id through the existing snapshot path, and 409s for in-flight duplicates, different bodies and streamed retries. The scope and error codes were agreed with the maintainer in the issue. Storage tests pass on SQLite and Postgres 17, and three races were caught and fixed before the PR, one of them by an independent code review."
+concepts:
+  - "Idempotency as a lease, not a cache"
+  - "Fencing stale owners with a token"
+  - "Storing a reference instead of a copy"
+  - "Agreeing scope before writing code"
+  - "Testing races on the database that shows them"
+---
+
+## Context: a stateful gateway in front of vLLM
+
+[Agentic API](https://github.com/vllm-project/agentic-api) is a Rust gateway that sits in front of vLLM (or any compatible inference server) and owns the stateful agentic APIs: an OpenAI-compatible Responses API and an Anthropic-style Messages API. A client makes one call, and the gateway loads earlier turns through `previous_response_id`, runs server-side tools, calls the model, and stores the result in SQLite or PostgreSQL. Each `POST /v1/responses` with `store: true` writes a new turn.
+
+[Issue #658](https://github.com/vllm-project/agentic-api/issues/658) asked for `Idempotency-Key` support on the write endpoints, so a retry does not create duplicate work.
+
+## The gap: every retry is a new turn
+
+This was a missing feature, not a crash, so there was no runtime repro to capture. On main there was no idempotency handling anywhere (`git grep` for the header returned nothing). The responses handler in `crates/agentic-server/src/handler/http/responses.rs` decoded the body and called `ExecuteRequest::run_http` with no key lookup, and the header was forwarded upstream unchanged by the proxy layer.
+
+So if a client timed out and retried, the gateway ran inference a second time and stored a second turn.
+
+![Before: the gateway ignores the Idempotency-Key header and forwards it upstream, so a retry runs inference again and stores turn B. After: the first request claims key K in the idempotency_keys table, and the retry runs no inference and gets turn A back. A retry while the first is running, or with another body, gets a 409.](/images/agentic-api-658/retry-replay.svg)
+
+## Constraints
+
+My first read was that this was too big for one contributor PR, and I said so in my notes before deciding to build it anyway:
+
+- **Missing foundations.** Per-principal ownership of stored state (#107, #656) and a retention sweeper (#657) were both still open. The issue assumed both.
+- **Protected code.** The change adds a table and sits on the request path (rehydration, engine, persist), which the project's contributor docs treat as protected and want agreed with maintainers first.
+- **A parallel PR.** A design review found that #665, opened the same day by the issue's author, adds migration `0015` and a tenant derivation. Mine had to fit around it.
+- **Several gateway instances share one database.** Two instances can receive the same key at the same moment, and an instance can die while holding one.
+- **No provider contract to copy.** The OpenAI and Anthropic Python SDKs ship `_idempotency_header = None` and never send this header on these routes, so this is a gateway extension with no recording to test against.
+
+So I posted the proposed scope in the issue before writing code. The maintainer agreed to the scope cuts and later revised the error codes, which I adopted.
+
+## Design
+
+**Chosen: a handler helper plus a lease table.** `POST /v1/responses` only, off by default. A new `handler/http/idempotency.rs`, modeled on the existing session identity helper, validates the header, derives a scope hash and claims the key before inference. The table copies the lease and `expires_at` pattern the project already uses for `message_threads`, and renewal and expiry run in the existing 10 second maintenance loop in `server.rs`, so no sweeper was needed.
+
+The record holds only the response id. A replay goes through the existing `get_snapshot`, so a background response shows its current status and a deleted response returns 404.
+
+Rejected:
+- **An axum middleware over all three write routes.** Less code per route, but a design review verified it would run before `require_api_key` on the merged router, which allows unauthenticated writes. It also needed a private copy of the request type outside the route registry.
+- **Storing the full response body.** It duplicates the snapshot the gateway already stores, needs a size cap, and keeps a response alive after the user deletes it.
+- **Doing it inside the executor's persist step.** It would close a crash gap (below), but it changes protected core code, needs an RFC and can't cover `store: false`.
+- **Rejecting `stream: true` with 400.** It would break clients that already send the header today. A streamed request runs normally and its key completes when the stream ends. A retry of it gets `409 idempotency_replay_unavailable`.
+
+The scope hashes the route, the tenant and the forwarded credential, never storing the raw credential. In one place I chose differently from the maintainer's suggestion. With OIDC, the scope uses the verified principal without the bearer token, because a token refresh between the timeout and the retry would otherwise produce a new scope and run inference twice. I called this out in the issue and the PR.
+
+## The fix
+
+The handler reads raw bytes so the exact body can be hashed, then admits the request:
+
+```rust
+let mut headers = upstream_request_headers(&parts.headers, &state.proxy_state.config, ProxyAuth::OpenAiBearer);
+let admission = idempotency::admit(&state, &parts, &mut headers, &bytes, &payload).await;
+drop(bytes);
+match admission {
+    Admission::Run(claim) => execute_responses(&state, headers, payload, claim).await,
+    Admission::Respond(response) => response,
+}
+```
+
+`Admission::Respond` is either a replay or a 409. A run completes the claim with the response id on success, completes it at the end of an SSE stream, and on error awaits a release so the retry can run again:
+
+```rust
+Err(e) => {
+    if let Some(claim) = claim {
+        claim.release().await;
+    }
+    executor_error_response(e)
+}
+```
+
+Claims use `INSERT ... ON CONFLICT DO NOTHING`. Taking over a stale claim is a conditional update, and every completion is fenced by the lease token:
+
+```sql
+UPDATE idempotency_keys SET request_hash = $1, state = 'in_flight', lease_token = $2, lease_until = $3,
+  response_id = NULL, expires_at = $4
+WHERE key_hash = $5 AND (state <> 'in_flight' OR lease_until <= $6)
+  AND (expires_at <= $6 OR (state = 'in_flight' AND request_hash = $1))
+```
+
+The outcomes:
+
+| Retry | Response |
+|---|---|
+| Same key and body, first one finished | the stored response, no inference |
+| Different body | `409 idempotency_key_reuse` |
+| First one still running | `409 idempotency_request_in_progress` with `Retry-After: 1` |
+| Background request, job already queued | the same response id, no second job |
+| First one was streamed | `409 idempotency_replay_unavailable` |
+| First one failed with an HTTP error | runs again |
+
+`store: false`, `/compact` and WebSocket ignore the header and forward it as before. The PR is 36 files, +1837/-30, including the migration, schema bookkeeping, config (`idempotency_key_ttl_seconds` or `AGENTIC_IDEMPOTENCY_KEY_TTL_SECONDS`) and docs.
+
+Three races came up while building it:
+- Writing the takeover SQL, I noticed my first condition let a request steal an expired record whose in-flight lease was still live. I tightened the `WHERE` clause.
+- An independent code review found the error path dropped the claim and released it in the background, so an immediate retry after a 5xx could still see the key held and get a 409. It failed 8 of 8 times on Postgres and 1 in 40 on SQLite. The release is now awaited before the error goes out, and I added that test to the Postgres CI job.
+- The same review pointed out the handler kept the raw body in memory for the whole request, even with the feature off. It is now dropped right after admission.
+
+Known gaps, stated in the docs and the PR: if the gateway crashes after the response is stored but before the key is recorded, a retry runs again. A stream that fails after its first event still spends the key, because releasing it would need the transport layer to read SSE event semantics, which the project's rules keep out of transport.
+
+## Verification
+
+The storage test file was written first and failed to compile on main because the module didn't exist. Then:
+
+| Suite | Result |
+|---|---|
+| `idempotency_storage_test` (claim and replay across restart, two instances racing, stale lease takeover with the old owner fenced, release on drop, expiry, scoping) | 8 passed on SQLite and on Postgres 17 in local docker |
+| `idempotency_test` server tests (one upstream call per replay, header not forwarded, each 409, held upstream, streamed retry, background, replay after DELETE is 404, 5xx frees the key, credential scoping, feature off) | 10 passed, repeated 40+ times on SQLite and 5+ times on Postgres 17 |
+| Same server tests with the admission call disabled | 6 of the original 9 fail, the rest are negative controls |
+| Ignored `storage::schema` tests on Postgres 17 | 4 passed |
+
+One early failure was in my own test, not the feature: a mock checked `input == "hold"`, but the gateway forwards input as message items, so the first request never held. I fixed the mock.
+
+Ran locally on macOS: the full `cargo test --no-fail-fast` for `agentic-server-core`, `agentic-server` and `agentic-llm-d` (3433 passed; two `messages_test` upstream-unreachable cases return 504 instead of 502, and they fail the same way on clean main on my machine), `cargo clippy` with `-D warnings` on those three crates, `cargo fmt --check` and `pre-commit run --all-files`. Workspace-wide clippy doesn't build on my machine because of a C++ dependency pulled in through `agentic-vllm`.
+
+Left to CI: the real Postgres 17 job with the two new steps I added to `rust.yml`, MSRV, and the rest of the workspace. The PR is a draft until #665 merges; then I'll rebase, take its tenant and renumber the migration.
+
+## Core concepts this exercised
+
+- **Idempotency as a lease, not a cache.** The hard part is the window while the first request is still running. A token-fenced lease with expiry answers "who owns this key right now" across instances and crashes; a plain lookup table can't.
+- **Fencing stale owners with a token.** Every completion and renewal checks the lease token, so an instance that lost its lease can't overwrite the new owner's record. A storage test covers that takeover directly.
+- **Storing a reference instead of a copy.** Keeping only the response id and replaying through the existing snapshot path avoided a second copy of every response and kept DELETE meaning what it says.
+- **Agreeing scope before writing code.** My first read said the work was too large and blocked on other features. Posting a narrow plan in the issue turned that into a scoped PR the maintainer had already agreed to, and made the one deliberate difference (OIDC scope) visible up front.
+- **Testing races on the database that shows them.** The release race showed up 1 in 40 times on SQLite and every time on Postgres. Running the same tests against a local Postgres, and adding them to the Postgres CI job, is what made it visible.

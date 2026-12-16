@@ -1,0 +1,136 @@
+---
+title: "Rolling back prefix-cache entries when SGLang fails over gRPC in llm-d-router"
+description: "Reproduced and root-caused a bug where an SGLang gRPC error item left a failed request's prefix blocks in llm-d-router's approximate prefix index, and designed a two-part fix that follows the maintainers' existing pattern."
+lede: "On the native SGLang gRPC route, a model server can fail a request with an error item inside the stream while the gRPC status stays OK. The router never read that item, so the request looked successful and the prefix-cache index kept blocks for a prompt that never ran. A second check in the cache producer meant that fixing the status alone was not enough."
+project: "llm-d"
+repository: "llm-d/llm-d-router"
+repositoryUrl: "https://github.com/llm-d/llm-d-router"
+issueNumber: "#5274"
+contributionType: "Bug fix"
+technicalArea: "LLM request routing / SGLang gRPC response handling and prefix cache"
+status: "Reproduced"
+prMerged: false
+date: "2026-12-14"
+complexity: "Medium"
+impact: 10
+issueUrl: "https://github.com/llm-d/llm-d-router/issues/5274"
+stack:
+  - "Go"
+  - "gRPC"
+  - "Protocol Buffers"
+  - "Envoy ext_proc"
+  - "SGLang"
+highlight: "Traced why a failed SGLang gRPC request kept its prefix-cache entries to two separate causes"
+shortSummary: "On llm-d-router's SGLang gRPC route, a GenerateStreamItem error item was skipped, so a failed request ended as a success and the approx-prefix producer kept its 10 prefix blocks. I reproduced it with the reporter's end-to-end test (both error arms fail, both controls pass) and found a second cause: responseFailed returns early on a non-natural end before it reads the status. The planned fix scans SGLang gRPC frames in the response handler, the pattern maintainers asked for in an earlier PR, and checks the status first in responseFailed. It passed a design review; implementation is next."
+concepts:
+  - "Finding every cause before fixing one"
+  - "Following the maintainers' chosen pattern"
+  - "Gating on the protocol, not the bytes"
+  - "Stating behaviour changes up front"
+  - "Keeping the hot path cheap"
+---
+
+## Context: a router that remembers prompts
+
+The [llm-d router](https://github.com/llm-d/llm-d-router) is a Kubernetes inference gateway. Its endpoint picker (EPP) sits behind Envoy as an ext_proc server and chooses a model server for each request. One of its plugins, `approx-prefix-cache-producer`, keeps an approximate index of which pod holds which prompt prefix blocks, so later requests with the same prefix can be routed to a pod that already has them cached.
+
+The producer adds a request's blocks in `PreRequest`, before the model server answers. If the request fails before any output, the blocks were never really cached, so the producer is meant to remove them again.
+
+For SGLang there is an opt-in native gRPC route: the chart selects `sglanggrpc-parser` only when the model server type is `sglang` and the protocol is `grpc`. [Issue #5274](https://github.com/llm-d/llm-d-router/issues/5274) reported that failures on this route did not trigger that rollback. The issue is assigned to me.
+
+## Symptom: a failed request keeps 10 blocks
+
+SGLang can answer with a `GenerateStreamItem.error` item while the gRPC status stays `OK`. The EPP treated that as a normal end of stream, so the request's prefix blocks stayed in the index and the request outcome was counted as completed.
+
+The reporter attached an end-to-end Go test that drives one request through the real `StreamingServer`, `Director`, `sglanggrpc-parser` and approx-prefix producer, with only the model server's headers, frames and trailers scripted. The prompt is 640 token IDs, which is 10 blocks of 64 tokens. I copied it into a worktree on upstream main and ran:
+
+```sh
+go test -count=1 -trimpath -run TestSGLangGRPCErrorItemRemovesPrefixEntries ./pkg/epp/requestcontrol/
+```
+
+| Subtest | Result on main |
+|---|---|
+| `control_normal_frame_status_0` | pass |
+| `control_trailers_only_status_13` | pass |
+| `error_item_status_0` | fail: expected 0 blocks, got 10 |
+| `error_item_status_13` | fail: expected 0 blocks, got 10 |
+
+![Today: an error item with code 502 reaches the EPP handler, which has no gRPC error scan, so responseFailed sees status 200 and the index keeps 10 blocks. With grpc-status 13, a non-natural end returns StartOfStream before the status is read. Planned: the handler scans SGLang gRPC frames and sets status 502, responseFailed checks the status first, and the index is left with 0 blocks.](/images/llm-d-router-5274/error-item-rollback.svg)
+
+## Root cause: two separate gaps
+
+**Nothing reads the error item.** In `sglanggrpc.go`, the parser returns early for any item without a frame (`if !item.HasFrame { return }`), so the error item is dropped. `sglangwire.ScanStreamItem` already sets an `IsError` bit, but nobody acts on it. In `pkg/epp/handlers/response.go`, `HandleResponseBody` scans SSE chunks for error events and records `ResponseStreamErrorStatus`, which the director later copies into `:status`. The gRPC branch of the same function only completes frames and never looks for an error. With grpc-status 0 the stream ends naturally, `:status` is 200, and `responseFailed` says the request succeeded.
+
+**The rollback check short-circuits.** In the approx-prefix plugin, `responseFailed` returns `StartOfStream` for any non-natural termination before it looks at the status. A non-OK grpc-status in the trailers sets `TerminationCauseError`. The error item arrived as a body chunk, so `StartOfStream` is false and the blocks are kept. That is why `error_item_status_13` would still fail even if the handler set `:status` to 502.
+
+## Constraints
+
+- **Field number collision.** SGLang's `GenerateStreamItem.error` is field 2, and so is vLLM's `GenerateResponse.outputs`. A plain wire scan flags normal vLLM frames as errors, so the scan has to be gated on the SGLang API surface.
+- **Maintainer direction.** On an earlier PR (#4898), a maintainer asked to remove an `ErrorStatus` field from the parser output and scan for errors in `HandleResponseBody` instead. Both #4898 and #5205 merged with that handler-level pattern.
+- **Hot path.** The scan runs on every response frame of the route, so it must not allocate.
+- **Batched requests.** An error item can carry an `Index` for one sample of a batch while the other samples keep streaming. #5205 already treats indexed aborts that way.
+- **No import cycle.** The helper can't live in `pkg/common/request`, because `grpcframe` imports it.
+
+## Design
+
+**Chosen: scan in the handler, then check the status first.**
+- In the gRPC branch of `HandleResponseBody`, when no status is set yet and the API surface is SGLang generate, walk complete frames with `grpcframe.ForEachPayload` and the existing `sglangwire.ScanStreamItem`. Only when `IsError` is set, `proto.Unmarshal` the item to read `ErrorBody.code` and whether `Index` is present. Skip indexed items. The status is the code if it is in 400..599, otherwise 500, the same rule `SSEPayloadErrorStatus` uses. Then set `ResponseStreamErrorStatus` and `responseStatusCode` exactly as the SSE branch does.
+- In `responseFailed`, check `:status >= 400` first and only then fall back to `StartOfStream` for non-natural ends. The precise prefix cache plugin already checks status first, so there is precedent.
+
+A prototype of both parts passed all four subtests of the reporter's test. The handler scan alone fixed only `error_item_status_0`.
+
+Rejected:
+- **Error status on `ParsedResponse` from the parser.** This is the field the maintainer asked #4898 to remove, and it changes a framework interface.
+- **A new, faster `sglangwire.ScanStreamError`.** About 13 ns per frame against about 96 ns for reusing `ScanStreamItem`, both with 0 allocations, but it re-implements oneof merge rules and adds a new export. Reusing the existing scan with a rare `Unmarshal` on the error path is simpler.
+- **An `ErrorCode` field on `StreamItem`.** It changes the scan's error behaviour for the coordinator, which shares that function.
+- **Handler scan only, ask about the reorder later.** Leaves the issue's grpc-status 13 case broken.
+- **Have approx-prefix read grpc-status like precise-prefix does.** Doesn't fix the status 0 case, and it breaks the rule that entries stay once real output was produced.
+- **Count indexed error items as failed.** Contradicts #5205 and would roll back the prompts of the whole batch.
+
+The design review approved this with two required changes, both now in the plan: an explicit decision and test for indexed error items, and a corrected behaviour statement. An error item after real output also removes entries, because an error status now wins over the "keep once output exists" rule, which matches how an SSE error event after output has behaved since #4898.
+
+## Planned fix
+
+This is the plan, not merged code. Implementation is the next step.
+
+| File | Planned change |
+|---|---|
+| `pkg/epp/handlers/response.go` | SGLang-gated error-item scan in the gRPC branch, plus a small helper |
+| `approximateprefix/plugin.go` | `responseFailed` checks status before termination cause; doc update |
+| `pkg/epp/handlers/server.go`, `requesthandling/types.go` | Doc comments for `ResponseStreamErrorStatus` and `Response.Headers` |
+| `approximateprefix/README.md` | The rollback rule |
+
+Behaviour changes I'll state in the PR:
+- An unindexed SGLang gRPC error item, at any position and with OK or non-OK trailers, marks the request failed with the item's status, and approx-prefix removes its entries. The usual failure side effects follow, the same as on the HTTP path: outcome and span status, latency reporter, and precise prefix cache hint release.
+- An HTTP 4xx/5xx chunk or an SSE error event followed by a non-natural teardown now also removes entries. The natural-end versions already did.
+- Unchanged: a non-OK grpc-status without an error item after real output keeps entries, and the endpoint health filter still classifies gRPC by grpc-status only.
+
+## Verification
+
+Done so far, locally on upstream main: the reporter's test fails on `error_item_status_0` and `error_item_status_13` with 10 blocks left, and both controls pass. That test uses `time.Sleep`, so I'll keep it as a local acceptance gate and not commit it.
+
+Planned tests, each to be shown failing before the fix:
+
+| Test | Case | Expected |
+|---|---|---|
+| `TestProcessClassifiesStreamErrorEvent` | error item, code 502, status 0 | failed, 502 |
+| | error item without a code | failed, 500 |
+| | error item, then grpc-status 13 | failed, 502 kept |
+| | error item after output frames | failed |
+| | error item split across body chunks | failed |
+| | indexed error item | completed |
+| | stream without an error item | completed |
+| | vLLM gRPC frame | completed, and must fail with the gate removed |
+| `TestPreRequestFailedResponseRollback` | error status after first chunk, non-natural end | entries removed |
+
+Everything here is Go unit and handler-level tests that run on a Mac with no GPU. No test drives a real SGLang server.
+
+Two follow-ups for separate issues, out of scope: the endpoint health filter's gRPC classification, and a gRPC counterpart of the abort status handling from #5204.
+
+## Core concepts this exercised
+
+- **Finding every cause before fixing one.** The obvious fix, reading the error item, would have left half the reporter's cases failing. Tracing the rollback check found the second cause before any code was written.
+- **Following the maintainers' chosen pattern.** A maintainer had already said where error detection belongs, and two merged PRs followed it. Matching that beats a cleaner-looking interface change.
+- **Gating on the protocol, not the bytes.** Two protobuf messages share a field number with different meanings, so the scan is keyed on the API surface, with a planned test that must fail if the gate is removed.
+- **Stating behaviour changes up front.** Reordering the rollback check changes some keep-or-remove outcomes. Listing them in the PR is better than having a reviewer discover them.
+- **Keeping the hot path cheap.** The common path reuses an allocation-free scan, and the full protobuf decode only runs when a frame is actually an error.

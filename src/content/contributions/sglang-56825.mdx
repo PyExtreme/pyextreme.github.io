@@ -1,0 +1,124 @@
+---
+title: "Making SGLang say when joint_lru eviction quietly turns itself off"
+description: "Added a startup warning to SGLang's unified radix cache when the joint_lru eviction policy was requested but the tree has more than one sliding-window sub-pool, so it falls back to per-component lru."
+lede: "An operator can ask SGLang's unified prefix cache for joint_lru eviction, and on a tree with two sliding windows it silently runs plain lru instead. The issue measured a 0.53 vs 0.06 prefix hit rate between the two on a prefix-heavy load. The fix is a few lines; the work was finding out which parts of a large RFC were still open upstream, and narrowing the condition so the warning fires only where the docs imply something works that does not."
+project: "SGLang"
+repository: "sgl-project/sglang"
+repositoryUrl: "https://github.com/sgl-project/sglang"
+issueNumber: "#56825"
+contributionType: "Diagnostics"
+technicalArea: "LLM inference serving / unified memory prefix cache eviction"
+status: "PR Open"
+prMerged: false
+date: "2026-12-10"
+complexity: "Simple"
+impact: 7
+issueUrl: "https://github.com/sgl-project/sglang/issues/56825"
+prUrl: "https://github.com/sgl-project/sglang/pull/57005"
+stack:
+  - "Python"
+  - "SGLang"
+  - "Radix cache"
+  - "KV cache"
+  - "Speculative decoding"
+highlight: "Made SGLang warn when joint_lru eviction falls back on a multi-window tree"
+shortSummary: "SGLang's joint_lru eviction policy only works when the unified radix tree has exactly one window sub-pool. Since a recent upstream change gives an all-sliding DFLASH draft its own window band, such trees can have two, and uses_joint_lru then returns False with nothing logged. I added a warning in UnifiedRadixCache.__init__, right after that check, that fires only when joint_lru was requested, the tree is enabled, and it has more than one window slot. It runs before the tree core is picked, so it covers both the Python and Rust cores. The new test failed on main and passes with the fix; everything ran on CPU, and the Rust core and GPU paths are left to CI."
+concepts:
+  - "Checking the real upstream before designing"
+  - "Scoping a diagnostic to avoid false positives"
+  - "Putting one check where every backend passes"
+  - "Negative tests and mutation checks"
+  - "Taking the small, uncontested slice of an RFC"
+---
+
+## Context: unified memory and the prefix tree
+
+[SGLang](https://github.com/sgl-project/sglang) is an LLM serving engine. Its **radix cache** keeps the KV of earlier prompts in a prefix tree, so a new request that shares a prefix can skip recomputing it. Under **unified memory**, one allocator holds full-attention KV, sliding-window KV and model state, and the tree keeps one slot per sub-pool. When memory runs low, the tree evicts nodes, and `--radix-eviction-policy` picks how. `joint_lru` walks the full and sliding-window components together by access time, which keeps more useful prefixes than evicting each component on its own.
+
+[Issue #56825](https://github.com/sgl-project/sglang/issues/56825) is an RFC from a team running a DFLASH speculative-decoding drafter whose layers are all sliding-window (window 4096) next to a target with a different window (512). Giving the drafter its own window pool means the tree has two window slots. The issue listed five design options and four questions for maintainers. Question 4 was whether SGLang could warn when `joint_lru` falls back to per-component lru, the way the tree-core fallback already logs.
+
+## Symptom: a policy that is set but not running
+
+With two window slots, `joint_lru` turns into plain lru and nothing in the log says so. The issue measured what that costs on a prefix-heavy load (600 prefixes of 32k tokens, random reuse): a 0.53 hit rate and 5.08 req/s with `joint_lru`, 0.06 and 2.72 with plain lru. An operator who set `joint_lru` has no way to tell which one they are getting.
+
+I could not reproduce the issue's setup (B300, TP4, their model and drafter). I could reproduce the silent fallback on CPU, with a small script that builds a `UnifiedRadixCache` over test storage with windows `(16, 8)` and `(16,)`. The two-window tree came back with `evicts_by_joint_lru` False, the one-window tree with True, and neither logged anything.
+
+![joint_lru is requested on a tree with two window slots, window_16 and window_8, so uses_joint_lru returns False. Before, each component evicts as plain lru with no log line. After, the same fallback happens but a warning naming both window sub-pools is logged once when the tree is built.](/images/sglang-56825/joint-lru-fallback.svg)
+
+## Root cause: the check had no voice
+
+`uses_joint_lru` in `unified_cache/unified_tree_core_interface.py` requires exactly one window slot, and its docstring says so on purpose. `UnifiedRadixCache.__init__` in `mem_cache/unified_radix_cache.py` calls it and stores the result in `self.evicts_by_joint_lru`. When it is False, the tree just evicts each component as lru. The Rust tree-core fallback for several windows is logged in `tree_core_registry.py`; the `joint_lru` fallback is not.
+
+## Constraints: what was actually still open
+
+My first recon was against my fork's main, which turned out to be 298 commits behind upstream. A design review caught it. Upstream #50742, merged about 20 hours before the issue was filed, already gives an eligible all-sliding DFLASH draft its own window band, gated on backend, dtype and parallelism. So the issue's first section was already fixed, and that change is exactly what now produces the second window slot.
+
+That shaped the scope:
+
+- **Don't duplicate or bypass #50742.** Teaching `draft_swa_layer_ids` about DFLASH, which was my first idea for option B, would have repeated it without its gates.
+- **No false positives.** `joint_lru` also acts as lru on some other trees (non-unified full/SWA, SWA plus Mamba), and that is already documented. A warning there would be noise.
+- **The bigger options are not mine to pick.** Multi-window support in the Rust core and in `joint_lru` itself is a new design, and the issue asks maintainers about it directly.
+
+The issue author also said they had option B working and would send a related `free_units` bug as its own PR. Before writing code I commented on the issue: I pointed out that #50742 already covered part 1, and asked the author whether they were already adding the warning to their own patch.
+
+## Design
+
+**Chosen: one warning in `UnifiedRadixCache.__init__`, right after `uses_joint_lru`.** It fires only when the policy is `joint_lru`, the tree is enabled, `joint_lru` was not kept, and the tree has more than one window slot. That is the one case where the flag's help text implies it works and it does not. The check runs before the Python or Rust tree core is chosen, so one place covers both.
+
+Rejected:
+- **Broad condition (any window tree where `joint_lru` is off).** Fires on trees where the lru behavior is already documented.
+- **Option B in `draft_swa_layer_ids`.** Duplicates #50742 and skips its eligibility gates.
+- **Option C (several windows in the Rust core and `joint_lru`).** Roughly 1.5k to 3k lines of Rust plus parity tests, and a design question for maintainers.
+- **Option E (keep the drafter's window out of the tree).** A maintainer choice, and only checkable on a GPU.
+- **Help text and docs wording.** Optional; I left it out to keep the PR minimal.
+
+I used WARNING rather than INFO (the tree-core fallback uses INFO) because `joint_lru` is only ever set on purpose. The PR offers to switch if maintainers prefer INFO.
+
+## The fix
+
+```python
+self.evicts_by_joint_lru = uses_joint_lru(params, self.tree_components)
+window_slots = self.window_slots()
+if (
+    params.eviction_policy.lower() == JOINT_LRU_EVICTION_POLICY
+    and not self.disable
+    and not self.evicts_by_joint_lru
+    and len(window_slots) > 1
+):
+    logger.warning(
+        "--radix-eviction-policy joint_lru needs exactly one window "
+        "sub-pool; this tree has %d (%s), so each component evicts as lru.",
+        len(window_slots),
+        ", ".join(map(str, window_slots)),
+    )
+```
+
+On the two-window test tree it logs that `joint_lru` needs exactly one window sub-pool and that this tree has 2 (`window_16`, `window_8`). It runs once per scheduler rank, when the tree is built, so there is no hot-path cost. The PR adds 55 lines and removes none, most of them tests.
+
+## Verification
+
+I wrote `TestJointLruFallbackIsLogged` in `test_unified_window_sub_pools.py` first. On upstream main its warning test failed (no WARNING logged) and the one-window case passed. With the fix both passed.
+
+An independent code review found a real bug in my first version: the warning also fired on a disabled tree (`--disable-radix-cache`). I added `not self.disable` and a test for it, then checked that the test bites: removing `not self.disable` makes it fail, restoring it makes it pass.
+
+| Case | Expected |
+|---|---|
+| Windows `(16, 8)`, `joint_lru` | WARNING naming `window_8`, `evicts_by_joint_lru` False |
+| Window `(16,)`, `joint_lru` | no WARNING, `evicts_by_joint_lru` True |
+| Windows `(16, 8)`, tree disabled | no WARNING |
+
+What ran locally, all on CPU on my Mac:
+- `test_unified_window_sub_pools.py`: 16 passed.
+- Related unified cache, window and placement suites: 78 passed, 244 subtests.
+- A wider run over 11 test files plus the `unified_radix_cache/` directory: 379 failed and 682 passed before the change, 379 failed and 684 passed after, with the same failure set. Those failures are environment ones on a Mac (HiCache host memory, and a HiCache native hash that is Linux only).
+- pre-commit on both files and the repo's `check_registered_tests.py` script.
+
+Left to upstream CI: the Rust tree-core tests (Linux only) and anything on a GPU. I have not seen this warning fire in a real DFLASH deployment. The change is a Python check in the cache constructor, so the CPU tests cover the code path itself, but not the GPU setup that produces the second window in practice.
+
+## Core concepts this exercised
+
+- **Checking the real upstream before designing.** My fork was 298 commits behind, and the part of the issue I first planned to build had already merged. Re-basing the analysis on upstream changed the whole plan.
+- **Scoping a diagnostic to avoid false positives.** The warning fires only in the case the docs don't cover, not on every tree where `joint_lru` acts as lru by design.
+- **Putting one check where every backend passes.** Placing it before the tree core is chosen means one line covers both the Python and Rust cores.
+- **Negative tests and mutation checks.** The disabled-tree test came from review, and removing the guard proved the test actually catches it.
+- **Taking the small, uncontested slice of an RFC.** The author owned option B and the related bug, and the big options needed maintainers, so I took the one question that had a clear answer.

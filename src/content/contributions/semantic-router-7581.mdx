@@ -1,0 +1,162 @@
+---
+title: "Streaming the Workflows final answer natively through Envoy in vLLM Semantic Router"
+description: "Made vLLM Semantic Router's Workflows Looper run its planner and worker steps inside the router and then hand the final synthesis call to Envoy, so a streamed Chat request gets the final answer token by token instead of in one block at the end."
+lede: "A Workflows decision in vLLM Semantic Router runs a planner, several worker steps and a final synthesis call before answering. Even when the client asked for a stream, all of it ran inside the router and the answer arrived in one block at the end. The hard part was deciding, before any header goes out, which requests can safely give up the router's control of the final answer, and making the streamed final call identical to the buffered one."
+project: "vLLM Semantic Router"
+repository: "vllm-project/semantic-router"
+repositoryUrl: "https://github.com/vllm-project/semantic-router"
+issueNumber: "#7581"
+contributionType: "Feature"
+technicalArea: "LLM request routing / Looper streaming"
+status: "PR Open"
+prMerged: false
+date: "2026-12-14"
+complexity: "Hard"
+impact: 9
+issueUrl: "https://github.com/vllm-project/semantic-router/issues/7581"
+prUrl: "https://github.com/vllm-project/semantic-router/pull/8934"
+stack:
+  - "Go"
+  - "Envoy ExtProc"
+  - "Server-Sent Events"
+  - "Kubernetes (Kind E2E)"
+  - "Python (provider mocker)"
+highlight: "Made multi-step Workflows answers stream to the client through Envoy in vLLM Semantic Router"
+shortSummary: "The Looper streaming gate only admitted Fusion, and WorkflowsLooper had no PrepareStreamingSynthesis, so every Workflows answer was buffered. Added PrepareStreamingSynthesis (planner and workers run in the router, the final request is built by a helper shared with the buffered path and dispatched by Envoy), decided eligibility before planning with three new buffering reasons (stateful_tool_use, final_fallback_policy, call_budget), and kept the per-request upstream call cap on the prepare path. Three internal review rounds found two parity bugs and a missing call cap; maintainer review asked for three more fixes. Unit tests failed first, live Kind E2E case left to CI."
+concepts:
+  - "Deciding irreversible things before the point of no return"
+  - "Parity by sharing code, not by copying it"
+  - "Keeping every limit when a request takes a new path"
+  - "Honest scope: what stays buffered and why"
+  - "Being explicit about what a test proves"
+---
+
+## Context: a router that runs multi-model workflows
+
+[vLLM Semantic Router](https://github.com/vllm-project/semantic-router) picks a model backend for each LLM request. It runs as an Envoy External Processor: Envoy hands it each request, and the router either rewrites the request and lets Envoy send it upstream, or answers the client itself.
+
+Some decisions do more than pick one model. The **Looper** algorithms make several model calls for one request. **Workflows** is one of them: a planner (static or dynamic) lays out steps, worker models run them, and a final synthesis call writes the answer the user sees. All of that used to run inside the router, and the router returned the finished body.
+
+An earlier change by the epic owner (#6609) taught the **Fusion** Looper to stream: the router runs the intermediate calls, builds the final request, and returns it to Envoy, which sends it upstream with `stream: true` and streams the answer straight to the client. That is the `StreamingLooper` interface with one method, `PrepareStreamingSynthesis`. [Issue #7581](https://github.com/vllm-project/semantic-router/issues/7581) asked for the same thing for Workflows, covering static and explicit `final.model` workflows and dynamic ones whose final producer is only known after planning.
+
+## Symptom: a streamed request still gets one block at the end
+
+With `looper.streaming.enabled: true`, a Chat Completions request with `"stream": true` to a workflows decision still waited for the planner, every worker and the final model before the client saw anything. The final synthesis is usually the longest call, so the user waited through all of it with nothing on screen.
+
+I confirmed the gap on upstream main with a throwaway test before claiming the issue:
+
+```
+go test ./pkg/extproc/ -run TestRepro7581 -v
+workflows eligible+streaming gate => false (want true after fix)
+WorkflowsLooper implements StreamingLooper => false
+```
+
+![Before: the Fusion-only gate sends a workflows request down the buffered path, the router runs the planner, the workers and the final model itself, and the client gets the whole answer at the end. After: the router still runs the planner and workers, then hands the final synthesis request to Envoy, and the client gets SSE chunks as the final model produces them.](/images/semantic-router-7581/final-stage-stream.svg)
+
+## Root cause: a Fusion-only gate and no prepare step
+
+Two pieces were missing:
+
+- In `pkg/extproc/req_filter_looper.go`, `shouldStreamLooperFinalStage` and `looperStreamingBufferingReason` returned early unless the decision's algorithm was Fusion. Workflows always got `unsupported_algorithm`.
+- In `pkg/looper`, only Fusion implemented `StreamingLooper` (`fusion_streaming.go`). `WorkflowsLooper` had no way to stop before the final call and hand it off.
+
+Some groundwork already existed. `resolveWorkflowsFinalStage` in `stage_ownership.go` already classified static workflows as eligible and dynamic ones as `selection_pending`. A post-plan resolver, `resolveWorkflowPlanFinalStage`, existed but nothing called it.
+
+## Constraints: what the router gives up when Envoy owns the final call
+
+Once Envoy streams the final answer, response headers are already on their way to the client. Anything the buffered path does after the final call can no longer happen. Reading `WorkflowsLooper.Execute`, that ruled out several cases:
+
+- **Tool calls.** In the buffered path the final model may answer with a tool call, and the router saves pause and resume state so the next turn can continue the workflow. A streamed final can't be intercepted to write that state. A tool resume turn also has to go through the router.
+- **`on_error: skip`.** If the final call fails, the buffered path falls back to a worker's answer. That fallback cannot replace an answer whose headers were already sent. The project's accuracy recipe uses `skip`, so this mattered.
+- **Eligibility for dynamic workflows.** The final producer is only known after planning, but the dispatch decision is made before. Falling back to buffered after planning would mean running the planner and workers twice.
+- **Drain accounting.** The issue asked that the workflow state lease stay balanced across completion, prepare failure and client disconnect.
+
+## Design
+
+**Chosen: decide eligibility before planning; after planning, only resolve the target model.** Everything that keeps a workflow buffered whatever the plan says (non-streaming request, output contract, tools, resume turn, `on_error: skip`, `algorithm.budget`) is checked up front. After that, `selection_pending` only means "the plan will name the producer", so the gate can admit it for workflows and the prepare step never needs a buffered fallback.
+
+**Rejected: let the prepared plan carry a buffered response for the ineligible case.** With valid config, a post-plan ineligible case can't happen once the up-front checks pass. It would add API surface and move tool and resume requests off the unchanged `Execute` path.
+
+**Rejected: run prepare as a step in the Looper graph.** It would change Fusion's behavior, which was out of scope.
+
+**Rejected: build the final request by hand with tools turned off.** That clears `tool_choice` and `function_call`, so the streamed body would differ from what the buffered path sends. I extracted the buffered builder into a shared helper instead.
+
+**Rejected: move the lease release to the end of the request.** My first reading was that `handleLooperExecution` released the workflow lease too early, while the final answer was still streaming. A design review pointed out that `Process` already holds the generation lease for the whole request and `svc.Close` waits for it to drain before closing the store, and that moving the release would break tests calling `handleLooperExecution` directly. I kept the existing `defer Release()` and added tests for the three lifecycle cases instead.
+
+I posted this plan on the issue and asked the epic owner two questions: should `on_error: skip` stay buffered for now, and should the prepare path's missing error mapping be fixed here or separately, since it touches Fusion too.
+
+## The fix
+
+The gate now admits workflows, and for workflows it also admits a pending selection, because every other buffering reason was settled before planning:
+
+```diff
+-	return ownership.Eligibility == looper.StreamingEligible
++	if ownership.Eligibility == looper.StreamingEligible {
++		return true
++	}
++	// A Workflows plan names its final producer; every other buffering
++	// reason was already settled before planning.
++	return decision.Algorithm.Type == config.DecisionAlgorithmWorkflows &&
++		ownership.BufferingReason == looper.BufferingReasonSelectionPending
+```
+
+`resolveWorkflowsFinalStage` gained `workflowsFinalStageBufferingReason`, with three new reasons: `stateful_tool_use`, `final_fallback_policy` and `call_budget`.
+
+The new `pkg/looper/workflows_streaming.go` runs the planner and worker steps exactly as `Execute` does, then resolves the target from the plan and builds the final request with the shared helper:
+
+```go
+ownership := resolveWorkflowPlanFinalStage(req, cfg, plan, stepResults)
+if ownership.Eligibility != StreamingEligible {
+	return nil, fmt.Errorf("workflows final stage cannot stream: %s", ownership.BufferingReason)
+}
+finalReq := workflowModelRequest(workflowFinalRequest(req, plan, original, stepResults), cfg, true)
+finalReq.Model = ownership.TargetModel
+```
+
+Usage, models used and iteration count come from the same `summarizeWorkflowExecution` the buffered path uses, minus the final call that Envoy now owns. The `flow` trace is not in the SSE frames; Router Replay restores it in the recorded response.
+
+The prepare step also runs under `budget.WithLimit(ctx, config.MaxUpstreamCallsPerRequest-1)`, leaving one call for the final dispatch. The buffered graph installs that per-request call cap, and the prepare path had skipped it. This applies to the Fusion prepare too.
+
+I also added a live E2E case, `looper-workflows-streaming`, to the `looper` profile. The provider mocker paces the final model's chunks 250 ms apart. The test checks for at least 4 content frames and at least 450 ms between the first delta and `[DONE]`, which a buffered answer cut into SSE frames could not meet. It also checks that the upstream final dispatch had `stream: true` and the worker's answer in its messages, and that Replay records the combined worker and final usage and the restored `flow` trace. Docs got a "Native streaming of the final answer" section listing what stays buffered and why. The PR is +1114/-9.
+
+## Verification
+
+I wrote the tests first and confirmed they failed: ownership subtests for each buffering reason, `pkg/looper/workflows_streaming_test.go`, gate rows in `req_filter_looper_streaming_test.go` and dispatch tests in a new `req_filter_looper_workflows_streaming_test.go`.
+
+| Test | What it checks |
+|---|---|
+| `TestWorkflowsPrepareStreamingSynthesisStaticFinalModel` | Static `final.model`: final model not called, target matches ownership |
+| `...DynamicResolvesTargetFromPlan` | Dynamic workflow streams to the producer the plan names |
+| `...MatchesBufferedExecution` | Streamed final body (minus stream fields), usage, iterations and models used equal a buffered `Execute` |
+| `...KeepsTheResolvedDefaultPlanner` | Default dynamic planner streams to the same model the buffered run picks |
+| `...StepFailureNeverReachesFinal` | A failed step under `on_error: fail` returns an error, no final dispatch |
+| `TestLooperStreamingDispatch_WorkflowsPrepareKeepsThePerRequestCallCap` | Prepare stops at the per-request call cap |
+| `...ReleasesLeaseOnPrepareFailure`, `...ReleasesLeaseOnClientCancel` | `svc.Close` returns after prepare failure and cancel |
+
+Three rounds of independent code review shaped the result. Round 1 found two blocking bugs. With the default dynamic planner, `resolveWorkflowPlanFinalStage` rebuilt the config instead of using the run's, so the streamed final went to a different model than the buffered run would use. I reproduced it with a failing test and passed the resolved config through. It also found that `algorithm.budget` was not enforced on the prepare path, which became the `call_budget` reason. Round 2 found the missing per-request call cap. I mutation-checked that fix: the test fails without the cap. Round 3 approved.
+
+On the PR, one maintainer approved and the epic owner requested three changes. They agreed `on_error: skip` stays buffered and the 429/401/400 error mapping goes to a shared follow-up. The follow-up fixes all three, each with a test that fails without it:
+
+- The final dispatch rejected a declared planner as the final producer because it ran under the client's permission scope. It now admits the decision's declared models while building the streamed final stage, and a second test checks that a planner whose context window is too small for the synthesized prompt still gets a 400.
+- `executeLooperGraph` and the streaming prepare now share `withLooperHopContext`, so prepared hops carry the same entrypoint, principal, masking scope and Replay run parent as buffered ones.
+- A worker that omits usage no longer marks a clean stream as aborted. Replay keeps no token totals for it, like the buffered path.
+
+An independent code review of that follow-up caught that an extra credential-refusal check I had added turned an existing typed 401 into a 502. I removed it, since refusal mapping on prepare belongs to the agreed follow-up.
+
+Ran locally on macOS:
+
+- `go test ./pkg/looper/ ./pkg/extproc/`: `pkg/looper` passes. In `pkg/extproc`, two tests fail, and they fail the same way on clean main on my Mac.
+- `-race -count=3` on the Looper streaming tests: pass.
+- `make check` (codespell, pre-commit, ruff, golangci-lint with 0 new issues, docs translation and config checks), `make build-e2e`, `make test-e2e-unit` (207/207) and `make config-schema-check`: pass.
+
+Not run locally: the live `looper-workflows-streaming` E2E needs Docker and Kind, so it only built here and is left to CI. Required CI passed on the opened revision. The call cap is covered by a unit test with a stand-in hop caller, not by the E2E.
+
+Related: [#7579](/open-source/semantic-router-7579/) lets Responses clients stream Looper final stages. Both PRs touch `shouldStreamLooperFinalStage`, so whichever merges second, I'll rebase it and add a Workflows plus Responses streaming case.
+
+## Core concepts this exercised
+
+- **Deciding irreversible things before the point of no return.** Once headers are sent, the router can't save tool state or swap in a fallback answer. Settling every such case before planning meant the prepare step never needs a buffered escape hatch, and nothing runs twice.
+- **Parity by sharing code, not by copying it.** The streamed final request comes from the same helper as the buffered one, and a test compares the two bodies, usage and models. The one parity bug a review found came from a place where the config was rebuilt instead of passed through.
+- **Keeping every limit when a request takes a new path.** The buffered graph enforced a per-request call cap and `algorithm.budget`. The new path skipped both until reviews caught it. Now it keeps the cap, and budgeted workflows stay buffered.
+- **Honest scope: what stays buffered and why.** Tools, resume turns, `on_error: skip` and budgets stay on the buffered path, each with a named reason in logs and docs, instead of streaming with quietly different behavior.
+- **Being explicit about what a test proves.** Unit tests and a mutation check cover the router's side. The live paced-stream E2E is written and builds, and it runs in CI, not on my Mac.

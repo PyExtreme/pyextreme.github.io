@@ -1,0 +1,143 @@
+---
+title: "Adding opt-in circuit breaking to vLLM's Agentic API gateway"
+description: "Added an opt-in, per-process circuit breaker to Agentic API, the Rust gateway in front of vLLM, so that when the inference upstream keeps failing, callers get an immediate 503 with retry-after instead of each waiting for a timeout."
+lede: "Agentic API forwards every inference call to one upstream and had no shared memory of failures, so when that upstream was overloaded every caller waited out its own timeout. A circuit breaker is a textbook pattern. The hard part was fitting it into a gateway with HTTP, SSE, WebSocket, background and passthrough paths, deciding exactly which outcomes count, and keeping a slow but healthy probe from wedging recovery."
+project: "Agentic API"
+repository: "vllm-project/agentic-api"
+repositoryUrl: "https://github.com/vllm-project/agentic-api"
+issueNumber: "#646"
+contributionType: "Reliability feature"
+technicalArea: "LLM serving gateway / upstream resilience"
+status: "PR Open"
+prMerged: false
+date: "2026-12-09"
+complexity: "Hard"
+impact: 9
+issueUrl: "https://github.com/vllm-project/agentic-api/issues/646"
+prUrl: "https://github.com/vllm-project/agentic-api/pull/666"
+stack:
+  - "Rust"
+  - "Tokio"
+  - "axum"
+  - "reqwest"
+  - "OpenTelemetry"
+highlight: "Made an overloaded inference upstream fail fast with a typed 503 instead of a timeout per caller"
+shortSummary: "Agentic API had no shared failure state for its inference upstream, so every request to an overloaded or dead upstream waited for its own timeout. I added an opt-in circuit breaker that gates every inference call at the two shared send paths, takes its outcome when headers arrive, and rejects with a typed 503 upstream_circuit_open plus retry-after while open. Off by default. The design was settled on the issue with its author, the HTTP tests were written first and failed before the gate existed, and the PR is open as a draft."
+concepts:
+  - "Failure classification"
+  - "State machines with generations"
+  - "Choosing the right layer for a gate"
+  - "Settling the contract before the code"
+  - "Honest test boundaries"
+---
+
+## Context: a stateful gateway in front of vLLM
+
+[Agentic API](https://github.com/vllm-project/agentic-api) is a Rust gateway that sits in front of vLLM (or any compatible HTTP inference server). vLLM serves tokens fast, but agent clients such as OpenAI Codex also need conversation state, server-side tools and multi-turn tool loops. Agentic API owns that layer: it serves the OpenAI-style Responses API and the Anthropic-style Messages API over HTTP, SSE and WebSocket, runs tools like web search and MCP on the server, stores conversation history, and calls the model upstream once per round. It also forwards plain routes like `/v1/chat/completions` and `/v1/embeddings` straight through to the same upstream.
+
+All of that traffic goes to one configured `llm_api_base`. [Issue #646](https://github.com/vllm-project/agentic-api/issues/646), filed by another contributor, asked for opt-in circuit breaking on that upstream.
+
+## Symptom: every caller pays the full timeout
+
+When the upstream is overloaded, slow or down, there is no retry or backoff in the inference path. Every request is sent, sits through its connect or read timeout, and then fails with a 502 or 504. The gateway keeps sending new traffic to the same upstream the whole time. `/ready` does not help: it probes the upstream's health endpoint, which can pass while inference itself is returning 503s or 429s, so load balancers keep routing to the pod.
+
+This was a missing feature rather than a bug, so there was nothing to reproduce. I confirmed it by reading the send paths and grepping `main` for any breaker or half-open logic (none).
+
+![Before: every request is sent to an overloaded upstream and each caller hits a timeout. After: five failures in a row open the circuit, the next requests get an immediate 503 with retry-after and nothing is sent, and after 30 seconds one probe tests recovery.](/images/agentic-api-646/circuit-breaker.svg)
+
+## Root cause: no shared failure state at the send sites
+
+Every upstream inference call goes through one of two places, and neither keeps any state between requests:
+
+- `send_request` in `executor/inference/http/mod.rs`, used by every Responses and Messages round (HTTP, WebSocket, background, tool loops, compaction).
+- The forwarding code in `proxy.rs`, which sends passthrough routes like chat completions, embeddings, audio and forwarded `/v1/messages`.
+
+Transport errors are mapped to 502 or 504 per request and then forgotten, so the gateway has no way to notice that the last fifty calls all failed.
+
+## Constraints
+
+- **The first contact was the issue author.** The author usually opens a PR for their own issues within hours, so in my first look I decided not to start. I asked on the issue first, and only started once they replied that they were not working on it. They also offered to review and suggested a draft PR to settle the config surface.
+- **Protected core.** A new field on `ExecutionContext` and a new `ExecutorError` variant are both things this repo's maintainer standards treat as core changes, so the extension points had to be small and named in the PR.
+- **Not every error means the upstream is sick.** A 4xx means the upstream is alive and the client sent something wrong. A failed upload or a client disconnect says nothing about the upstream. In reqwest, upload body errors look like other request errors, so only `is_connect()` and `is_timeout()` can safely count.
+- **Non-streaming calls have no deadline.** JSON rounds pass a zero timeout, so a probe sent to a hung upstream would never finish and could hold the half-open slot forever.
+- **Streaming must not turn a rejection into a 200.** On the first round of a streamed response, an error that is not on `engine/streaming.rs`'s defer list becomes a 200 SSE stream with `response.failed` inside. The rejection had to be listed there to come back as a real 503.
+- **File size caps.** The repo enforces per-file line caps, and `executor/error.rs` and `messages_stream.rs` were already within a few lines of theirs.
+
+## Design
+
+I compared three placements, then ran a design review on the chosen one.
+
+**Chosen: gate at the two shared send paths.** A new `upstream_breaker` module next to `proxy.rs` and `readiness.rs` holds a `UpstreamBreaker` that is a no-op when disabled. `ExecutionContext` builds one from config, and `build_state` hands the same instance to `ProxyState`, so forwarded and executor calls feed one circuit. Each call is admitted before anything is sent and settled when headers arrive.
+
+Rejected:
+- **An axum middleware in the server crate**, the shape the earlier rate limiting PR used. It sees one client request, not one upstream call, so it would miss WebSocket frames, background creates, and every tool-loop round after the first.
+- **A new owner type bundling URL, client and breaker.** It removes a public `ExecutionContext` field, mixes a refactor into a feature, and collided with an open Messages refactor PR.
+- **Wrapping the reqwest client.** That needs a new middleware dependency and would also gate web search and file search, which share the client.
+- **Reusing the existing transport error.** A rejection would be mislabeled as a transport failure.
+- **Lock-free atomics.** About 40% more code and an ABA risk on the deadline for no gain at this rate. A `std::sync::Mutex` is never held across an `.await`, same as the rate limiter.
+
+The design review pushed several changes into the plan before any code: count only connect errors and timeouts, settle at headers, make 4xx neutral, use consecutive counting with 502/503/504 as the default failure set, give the half-open probe a deadline, and build `retry-after` from one helper (moved out of `rate_limit.rs`).
+
+On the issue, the author and I then settled the contract: failures are a consecutive streak (any success resets it, an old streak starts over), 4xx and unlisted 5xx are neutral, 429 only counts if configured, rejections are 503 with a distinct code `upstream_circuit_open` so they are never confused with a real 502 or 504, and there is one breaker per process for the single upstream, built so it can be keyed per URL later with only wiring changes.
+
+## The fix
+
+The executor send path admits before sending and settles on whichever way the send ends:
+
+```rust
+let permit = breaker.admit()?;
+...
+let resp = match sent {
+    Ok(Ok(resp)) => {
+        permit.settle_status(resp.status());
+        resp
+    }
+    Ok(Err(error)) => {
+        permit.settle_error(&error);   // counts only connect errors and timeouts
+        ...
+    }
+    Err(_) => {
+        permit.settle_timeout();
+        ...
+    }
+};
+```
+
+A permit that is dropped without settling (client disconnect, cancelled round) counts as neutral. Every state change starts a new generation, and an outcome only counts in the generation that admitted it, so a slow request from before the circuit opened cannot close it.
+
+An independent code review found the one real bug in my first version: a slow but healthy JSON probe ran past the open interval and reopened the circuit. I changed it so an expired probe slot admits one more probe in the same generation, both probes' outcomes still count, and only the current probe can free the slot:
+
+```rust
+(Phase::HalfOpen { probe_deadline }, Outcome::Neutral) => {
+    // Only the current probe frees the slot; an earlier one no longer holds it.
+    if probe_deadline == ticket.probe_deadline {
+        self.phase = Phase::HalfOpen { probe_deadline: None };
+    }
+    None
+}
+```
+
+While open, a caller gets a 503 in its own API's envelope, before any SSE frame on a first round, with `retry-after` and `retry-after-ms`. The message says the circuit is open and the request was not sent, because the Anthropic envelope has no code field. Two follow-up rounds came from the issue author's review: renaming the error to `upstream_circuit_open`, and recording forwarded rejections as `error.type=upstream_circuit_open` in traces instead of lumping them with real upstream statuses. The breaker exports a state gauge and a transition counter. It is configured through `[responses]` or `AGENTIC_UPSTREAM_BREAKER_*` env vars and stays off unless a failure threshold is set. Docs cover the config, the error, the metrics and what does not count.
+
+## Verification
+
+I wrote the HTTP tests in `upstream_breaker_test.rs` before the gate existed. Five of the six failed as expected; the sixth, which checks that a disabled breaker forwards everything unchanged, passed. In the second follow-up, the new trace test failed first with both spans labelled `upstream_status`, then passed after the split.
+
+| Layer | What it checks |
+|---|---|
+| 15 unit tests, mostly on paused Tokio time | open at threshold, reject while open, retry-after shrinks, old streak starts over, success resets, half-open success and failure, neutral probe keeps it half-open, slow probe, only the current probe frees the slot, stale generations ignored, two instances isolated, status classification, connect error counts, failed upload is neutral, metrics |
+| 2 transport tests | a header timeout opens the circuit and later calls never reach the upstream; a cancelled call is neutral |
+| 6 HTTP tests | Responses JSON and stream, Messages tool loop and forwarded, chat completions, one circuit across routes, 4xx and malformed requests do not count, mid-stream failure does not count, disabled forwards everything |
+| 1 trace test | a rejected forwarded request is labelled `upstream_circuit_open`, apart from a real upstream 503 |
+
+Ran locally on macOS: the full workspace suite excluding the two native crates, 3462 passed, 2 failed, 27 ignored, then the core and server crates again after each follow-up (3413 and 3414 passed, same 2 failures). The 2 failures are `messages_test` cases that expect 502 for an unreachable upstream and get 504 on my Mac; they fail the same way on clean `main`. `cargo clippy -D warnings`, `cargo fmt --check` and the pre-commit hooks pass.
+
+Left to CI: `agentic-vllm` and `agentic-server-native`, which do not build on my machine because of a C++ header issue in a dependency. Not covered by any test: the `build_state` wiring itself (the HTTP tests repeat it) and the WebSocket and background rejection shapes. The PR is a draft, and CI is waiting on maintainer approval for a first-time contributor.
+
+## Core concepts this exercised
+
+- **Failure classification.** A breaker is only as good as its definition of failure. Deciding that 4xx, unlisted 5xx, uploads and disconnects are neutral mattered more than the state machine itself.
+- **State machines with generations.** Tagging every admitted request with the generation that let it in made stale outcomes harmless and made the slow-probe fix a small, testable change.
+- **Choosing the right layer for a gate.** The middleware version would have been easier but would have missed most upstream calls. Gating at the two send paths covered every route with one owner.
+- **Settling the contract before the code.** Asking the issue author first, then opening a draft PR with the decisions listed, turned review into confirming choices instead of redoing them.
+- **Honest test boundaries.** Paused-time unit tests prove the state machine, HTTP tests prove the wire shape, and the PR says plainly which paths no test covers yet.

@@ -25,6 +25,7 @@ const repositoryPoints: Record<string, number> = {
 	'vllm-project/semantic-router': 17,
 	'vllm-project/aibrix': 17,
 	'llm-d/llm-d-inference-sim': 15,
+	'vllm-project/agentic-api': 14,
 };
 
 /** Technical depth, out of 25. */

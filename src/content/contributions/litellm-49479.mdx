@@ -1,0 +1,143 @@
+---
+title: "Keeping JSON-RPC ids on LiteLLM's configured pass-through routes"
+description: "A fix so admin-configured pass-through routes forward the client's own id, tags and metadata to the upstream server, without leaking anything the proxy's hooks wrote into the body."
+lede: "LiteLLM's configured pass-through routes silently dropped the top-level id from every JSON-RPC request, so MCP-style servers answered with replies the client could not match. Exempting one field was easy. The hard part was that the body being stripped is also where auth hooks and guardrails write the key's metadata, so every wider fix risked sending that metadata upstream or past a guardrail."
+project: "LiteLLM"
+repository: "BerriAI/litellm"
+repositoryUrl: "https://github.com/BerriAI/litellm"
+issueNumber: "#49479"
+contributionType: "Bug fix"
+technicalArea: "LLM gateway / pass-through endpoints"
+status: "Upstream Recognised"
+prMerged: false
+date: "2026-11-09"
+complexity: "Hard"
+impact: 10
+issueUrl: "https://github.com/BerriAI/litellm/issues/49479"
+prUrl: "https://github.com/BerriAI/litellm/pull/50667"
+stack:
+  - "Python"
+  - "pytest"
+  - "httpx"
+  - "FastAPI"
+  - "JSON-RPC"
+  - "Redis"
+shortSummary: "Configured pass-through routes now forward the client's own values for fields that share a name with LiteLLM params, such as the JSON-RPC id, by copying them before hooks run and adding them back only to the upstream request. Six review rounds closed four guardrail and logging leaks the maintainer's preferred shape introduced. The reporter approved the PR; a maintainer later fixed the issue with an opt-in per-route setting and the PR was closed as superseded."
+concepts:
+  - "Separating what the client sent from what the proxy wrote"
+  - "Failing closed around guardrails and hooks"
+  - "Reworking a requested design when evidence demands it"
+  - "Mutation checks on security-relevant tests"
+  - "Stating what ran locally and what was left to CI"
+---
+
+## Context: a pass-through route is supposed to pass things through
+
+[LiteLLM](https://github.com/BerriAI/litellm) is an LLM gateway. Besides its own OpenAI-style endpoints, an admin can configure pass-through routes in `general_settings.pass_through_endpoints`: a path such as `/canon-skills` on the proxy that forwards to any target URL, while LiteLLM still does auth, guardrails, spend tracking and logging. People use these to put MCP and other JSON-RPC services behind the proxy.
+
+[Issue #49479](https://github.com/BerriAI/litellm/issues/49479) reported that those routes strip `id` from JSON-RPC request bodies.
+
+## Symptom: the upstream never sees the id
+
+I reproduced it with a stub upstream that logs the raw body it receives, behind a proxy running two workers with a dedicated Redis. The client sent:
+
+```bash
+curl -s -X POST http://127.0.0.1:4000/canon-skills \
+  -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"skills/list","params":{},"canary":"kept"}'
+```
+
+On main, all four requests reached the upstream as `{"jsonrpc":"2.0","method":"skills/list","params":{},"canary":"kept"}`. The reply came back without an `id`, so a JSON-RPC client cannot tell which request it answers. Nothing in the proxy log says a field was removed.
+
+![Before: the client body with id 1 goes through the proxy, which pops every LiteLLM param name from the body, so the upstream server receives no id and the reply cannot be matched. After: the proxy copies the client's own values before hooks run and adds them back only to the upstream request, so the upstream receives id 1. Built-in provider routes are unchanged and hook-written litellm_metadata is never forwarded](/images/litellm-49479/jsonrpc-id.svg)
+
+## Root cause: one pop does two jobs
+
+In `litellm/proxy/pass_through_endpoints/pass_through_endpoints.py`, `HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint` builds LiteLLM's own params with:
+
+```python
+{k: _parsed_body.pop(k) for k in types_utils.all_litellm_params if k in _parsed_body}
+```
+
+`all_litellm_params` had 406 names on the commit I started from, and `ObservabilityOptions.id` is one of them. The pop happens in place on the body that is later sent upstream, so the client's `id` is treated as a LiteLLM setting and removed. Other generic names like `metadata`, `tags` and `num_retries` go the same way.
+
+The same pop is also what removes things the proxy itself put into the body before forwarding: the `litellm_logging_obj`, the `metadata.guardrails` list and, when a pre-call guardrail runs, a `litellm_metadata` object holding the key's hashed token, spend and permissions. So the pop cannot simply be deleted.
+
+`id` is the only JSON-RPC 2.0 member in that list, and nothing on the pass-through path reads `litellm_params["id"]`, so keeping it out of LiteLLM's params loses nothing. The A2A endpoints already exempt `{"id", "metadata"}` from the same extraction.
+
+## Constraints: built-in routes and guardrails
+
+- **Built-in provider routes must not change.** The same function serves LiteLLM's own provider pass-throughs, where a stray `id` could make a strict provider return 400, and an existing registry test pins that every LiteLLM-owned name stays out of those bodies.
+- **Nothing the proxy wrote may reach the upstream.** An earlier draft PR on the issue changed configured routes to drop only `litellm_logging_obj`. A design review reproduced that on its diff: with a pre-call guardrail, the upstream received `litellm_metadata` with the hashed key token, spend and permissions, plus the guardrail names.
+- **Guardrails must still see what goes upstream.** The pass-through guardrail scans the request body but skips `metadata`, `litellm_metadata` and keys starting with `_`, so anything forwarded under those names goes out unscanned.
+
+## Design: from one field to the client's own fields
+
+My first version was the narrowest one: on configured routes only, skip `id` in the pop, using the same endpoint marker the function already used for budget fields. I rejected forwarding every colliding name, because it would send `tags` or `num_retries` to strict upstreams that never got them before, and left that as a question for the maintainers.
+
+A maintainer requested changes: they did not want an `id` special case and asked for the draft PR's shape, where configured routes drop only `litellm_logging_obj`. I implemented their shape and raised the leak as a question in my reply. Over the next rounds, automated review found four regressions caused by that shape:
+
+1. A client `guardrails: []` at the body root survived into the post-call hook data and skipped the route's post-call guardrail.
+2. Hook-written `litellm_metadata` reached the upstream on guarded routes.
+3. Client `metadata` was forwarded on guarded routes without being scanned, so a blocked word under `metadata` passed with HTTP 200.
+4. Hook-written `litellm_metadata` stayed in the body that success callbacks and `proxy_server_request.body` log.
+
+The independent code review also found that client metadata could spoof `user_api_key_metadata.disable_global_guardrails` in the post-call hook data, and that configured Anthropic routes lost the earlier `metadata` narrowing from #49333. Later, keys starting with `_` (21 LiteLLM params, such as `_router_weights`) turned out to be forwarded unscanned the same way, and automated review noted that a custom pre-call hook masking `id` or `tags` would be undone.
+
+Patching each leak one at a time would not have converged, so I changed the shape instead:
+
+- **Chosen.** `init_kwargs_for_pass_through_endpoint` goes back to main and strips every LiteLLM name on every route, so logs, hooks and guardrails see exactly what they saw before. Separately, on configured routes only, the client's own values for those names are copied before any hook runs and added back only when the upstream request is built.
+- **Rejected: scanning client `metadata` separately.** It meant changing the guardrail handler for every route, which is a much bigger change than the bug.
+- **Rejected: `id` on every route.** It changes provider routes and breaks the registry test.
+
+The PR text says this differs from the shape asked for in review, and why.
+
+## The fix: copy before hooks, add back only what is still safe
+
+```python
+def _client_fields_safe_to_forward(
+    client_fields: Mapping[str, object] | None,
+    hooked_body: Mapping[str, object],
+    has_pre_call_guardrails: Callable[[Mapping[str, object]], bool],
+) -> Mapping[str, object] | None:
+    if client_fields is None:
+        return None
+    unchanged_by_hooks: Final = {k: v for k, v in client_fields.items() if hooked_body.get(k) == v}
+    if not any(map(skipped_by_full_payload_scan, unchanged_by_hooks)) or not has_pre_call_guardrails(hooked_body):
+        return unchanged_by_hooks
+    return {k: v for k, v in unchanged_by_hooks.items() if not skipped_by_full_payload_scan(k)}
+```
+
+`_client_litellm_fields` takes a deep copy of the client's LiteLLM-named fields, and returns nothing on built-in provider routes. A field is forwarded only if the hooked body still holds the same value, so a hook that changed or removed it wins. On a route with a pre-call guardrail, fields the scan skips are dropped. `skipped_by_full_payload_scan` moved into the guardrail handler so the handler and the pass-through use the same rule. The post-call hook data is built from the stripped body plus the route's guardrails only, and the Anthropic `metadata` narrowing is now keyed on the target URL so configured Anthropic routes keep it.
+
+## Verification: before and after on a live proxy, plus real-app tests
+
+I wrote the tests first and ran them against the starting commit. The main one sends requests through the proxy app to a config route, a config `include_subpath` route and a DB-backed route, with a JSON-RPC body and a body carrying `tags`, `metadata` and `num_retries`, and asserts the upstream body equals what the client sent. All 6 cases fail on the merge base. Other real-app tests cover each finding above:
+
+| Test checks | Fails when |
+| --- | --- |
+| Guarded route forwards JSON-RPC body unchanged, drops unscanned `metadata`, `litellm_metadata`, `_router_weights` | Hook-written fields or unscanned metadata are forwarded |
+| A custom pre-call hook that removes `id` and rewrites `tags` | The original client values are added back |
+| Logged `input` and `proxy_server_request.body` hold nothing beyond the client's fields | Hook-written `litellm_metadata` stays in the body |
+| Spoofed `disable_global_guardrails` or root `"guardrails": []` | The post-call guardrail is skipped |
+| Configured Anthropic route forwards only an acceptable `metadata.user_id` | The #49333 narrowing is lost |
+
+Mutations were caught too: never restoring client fields fails the forwarding cases, restoring them on built-in routes fails 14 cases, and running the scan decision on the filtered body fails the metadata case.
+
+Live, with the guarded route and a callback that prints what logging integrations receive: on the earlier commit of the PR, 18 of 20 logged lines carried `litellm_metadata` and the blocked word under `metadata` and `_router_weights` reached the upstream with HTTP 200. On the reworked commit, 0 of 20 logged lines had it, those fields were not forwarded, the blocked word in `params` still got a 400, and `/canon-skills` forwarded `"id":1`.
+
+The targeted suites gave 10,019 passed and 10 failed. Nine of the failures fail the same way on the merge base, and the tenth is flaky under xdist and passes alone. `make check` passed. The last two commits, the hook-change rule and a merge of main that resolved conflicts in the same file, were checked with targeted tests but not rerun live, and the full suite on the merge was left to CI. The PR's CI runs were waiting on maintainer approval for fork workflows when I last checked.
+
+## Outcome upstream
+
+The issue reporter approved the PR the day after I opened it. A maintainer requested the design change described above, and after the last round I merged main, addressed the remaining findings and asked for another look. Later I said I could not rebase it again and invited the maintainers to change it and take it forward.
+
+On 2026-12-15 a maintainer's PR, [#58913](https://github.com/BerriAI/litellm/pull/58913), merged and closed the issue, and my PR was closed as superseded. Their fix is built differently: it adds a per-route `strip_litellm_params` setting that defaults to the old behavior, and `false` forwards the client's values as sent. It shares the broad idea of copying the client's values before hooks and adding them back only to the upstream request, but it makes the behavior opt-in rather than the default for configured routes, has the guardrail scan include the forwarded fields instead of dropping unscanned ones, and forwards hook edits instead of dropping changed values.
+
+## Core concepts this exercised
+
+- **Separate what the client sent from what the proxy wrote.** The bug came from one mutable body serving both purposes. Keeping the proxy's view exactly as before and rebuilding only the upstream body is what made the leaks stop.
+- **Fail closed around guardrails and hooks.** When a field would bypass a scan, or a hook has changed it, not forwarding it is the safe default.
+- **Follow the reviewer, then follow the evidence.** I implemented the requested shape and flagged the leak I expected, and changed course only when tests proved the shape itself caused the regressions, then said so in the PR.
+- **Make security tests prove themselves.** Each new test was run against the commit before its fix, and mutations confirmed the tests catch the specific regression they name.
+- **Say what was not verified.** The PR separates what ran live, what ran as unit tests, and what was left to CI.

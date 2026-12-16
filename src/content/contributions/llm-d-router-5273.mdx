@@ -1,0 +1,140 @@
+---
+title: "Unpinning decode from a vanished rollout revision in llm-d-router"
+description: "Fixed llm-d-router's coordinator pinning a decode request to the prefill pod's rollout revision even when prefill handed over no KV cache, which turned a rollout into client 503s."
+lede: "During a DisaggregatedSet rollout, llm-d pins a request's decode leg to the revision its prefill leg ran on, so KV blocks only move between matching pods. When prefill returned no handoff, the coordinator still sent the pin, and if the rollout removed that revision in between, decode got a 503. The fix itself is small; the care went into which state to clear, where, and which setups had to keep the pin."
+project: "llm-d"
+repository: "llm-d/llm-d-router"
+repositoryUrl: "https://github.com/llm-d/llm-d-router"
+issueNumber: "#5273"
+contributionType: "Bug fix"
+technicalArea: "LLM request routing / P/D disaggregation and rollout revision pinning"
+status: "Implementation"
+prMerged: false
+date: "2026-12-14"
+complexity: "Medium"
+impact: 10
+issueUrl: "https://github.com/llm-d/llm-d-router/issues/5273"
+stack:
+  - "Go"
+  - "Kubernetes"
+  - "vLLM"
+  - "NIXL"
+  - "gRPC"
+highlight: "Stopped rollouts from failing decode requests that never needed the old revision"
+shortSummary: "llm-d-router's coordinator forwarded the prefill EPP's x-llm-d-disagg-revision to decode even when a kv-nixl prefill returned no remote_block_ids and decode would recompute the prompt anyway. If a rollout removed that revision before decode was scheduled, the decode EPP's screener failed closed with a 503. I added RequestContext.ClearRevisionDecision, which drops the captured revision and rotates the revision decision ID, and call it on both prefill paths when there is no handoff and no encode ran. Tests written first failed on upstream main for the HTTP path, the conditional-decode path and the vLLM gRPC path."
+concepts:
+  - "Pin only what actually depends on the pin"
+  - "Clearing state, not skipping a write"
+  - "Following a shared key through every consumer"
+  - "Scoping a fix to what is proven"
+  - "Writing the behavior change down for reviewers"
+---
+
+## Context: prefill, decode and rollout revisions
+
+The [llm-d router](https://github.com/llm-d/llm-d-router) is a Kubernetes inference gateway. With prefill/decode (P/D) disaggregation, a coordinator runs one request as separate legs: a prefill pod builds the KV cache for the prompt, and a decode pod generates tokens. With the `kv-nixl` connector, prefill answers with `kv_transfer_params` that include `remote_block_ids`, and decode pulls those blocks over NIXL.
+
+Each leg is scheduled by an endpoint picker (EPP). During a DisaggregatedSet rollout, the `disaggregatedset-rollout-screener` plugin keeps old and new model server revisions apart. The prefill EPP returns `x-llm-d-disagg-revision`, the coordinator forwards it to the decode leg, and the decode EPP treats that header as strict: only pods of that revision are candidates, and if there are none it answers 503. That pin exists so KV blocks never cross revisions.
+
+[Issue #5273](https://github.com/llm-d/llm-d-router/issues/5273) reported decode 503s during a rollout.
+
+## Symptom: a 503 for a request that had no KV to protect
+
+The reported setup used separate prefill and decode EPPs, a `render -> prefill -> decode` pipeline with `kv-nixl`, and the screener on both EPPs. The rollout removed the last old-revision group while a request sat between its prefill and decode legs:
+
+- the prefill leg landed on the old revision and returned no `kv_transfer_params` because that pod was shutting down
+- the coordinator logged "decode will recompute the prompt" and still sent `x-llm-d-disagg-revision: <old>` on decode
+- the decode EPP found no endpoint for that revision and returned `screeners eliminated all endpoint candidates`
+
+The client got a 503, about 1 in 3,400 requests in the window, once per old-group removal. In this case the pin protected nothing: there was no handoff.
+
+I reproduced it on upstream main with an httptest-based test in the coordinator steps package. A stub gateway answers prefill with revision `rev-old` and no `kv_transfer_params`, and answers decode with 503 when the request carries `rev-old`, which is what the strict screener does once that revision has no endpoint:
+
+```
+go test ./pkg/coordinator/steps/ -run TestRepro5273 -count=1 -v
+    pipeline error: step "decode" failed: decode: upstream returned HTTP 503 (response already streamed to client)
+    client status: 503, decode leg revision header: "rev-old", decode kv_transfer_params sent: map[]
+--- FAIL
+```
+
+Decode went out with empty KV params, so nothing tied it to `rev-old`, and still carried the pin.
+
+![Before: prefill runs on rev-old and returns no block IDs, the decode request still carries revision rev-old with empty KV params, the decode EPP finds no rev-old pods and the client gets a 503. After: the same prefill, but the decode request has no revision header and a new decision ID, the decode EPP picks a revision with live pods and the client gets a 200.](/images/llm-d-router-5273/decode-unpin.svg)
+
+## Root cause: the header capture ignored the no-handoff decision
+
+In `pkg/coordinator/steps/prefill.go`, `PrefillStep.Execute` calls `recordPrefillOutcome`, which works out `decodeRecomputesPrompt` (kv-nixl and no `remote_block_ids`) and logs it. Right after, it called `reqCtx.CaptureResponseHeaders(resp.Header)` unconditionally, storing the prefill EPP's revision. `RequestContext.ForwardedHeaders` in `pkg/coordinator/pipeline/context.go` then puts every captured header on later legs, so the decode request carried the revision even though the NIXL connector had already sent an empty `kv_transfer_params` for the same condition. The vLLM gRPC prefill path in `vllm_grpc.go` had the same order.
+
+The EPP side was working as documented: the screener README says a strict header with no matching endpoint returns 503 and never silently substitutes another revision.
+
+## Constraints
+
+- **The revision can arrive before prefill.** A conditional-decode 412 also stamps the revision into the captured headers. Skipping prefill's capture would leave that copy in place.
+- **The decision ID pins too.** The coordinator forwards `x-llm-d-revision-decision-id` on every phase. With one EPP or a shared syncer, a coordinating screener calls `getOrSetRevision` with that ID, so a headerless decode with the same ID would read back the old revision and still fail.
+- **Encode changes the answer.** After an encode phase, a vLLM gRPC re-run of prefill loads encoder output from the encode pods' revision. Releasing the pin there is not safe.
+- **Only kv-nixl can tell.** The "no handoff" signal exists only for kv-nixl. Shared storage, offloading and SGLang paths have no equivalent and stay as they are.
+- **Other forwarded headers must survive.** `forward_response_headers` is a generic list that can also carry soft affinity headers, so I could not just clear everything.
+
+## Design
+
+**Chosen: the coordinator releases the revision decision when decode recomputes.** It is the only component that knows there is no handoff, and every decode leg (HTTP proxy, force-stream, vLLM gRPC, SGLang) builds its headers from `ForwardedHeaders`, so one change in `RequestContext` covers them all. The new method deletes the captured revision and gives the request a new decision ID. It only runs when no encode ran (`EncodeFanout == 0`).
+
+Rejected:
+- **Skip prefill's header capture when there is no handoff.** Misses a revision already captured from a conditional-decode 412, drops every other forwarded header, and still needs the new decision ID.
+- **Clear every captured header.** Would also cover a custom `revisionHeaderName`, but it changes the meaning of the generic forward list. I left that as a question for the maintainer.
+- **Make the pin advisory in the screener.** Changes the screener's fail-closed contract, needs the coordinator and EPP upgraded together, and overlaps an open PR on the same code.
+- **Catch the decode 503 and re-route.** The only option that also covers "real handoff, revision gone", but `no_endpoints` is ambiguous, it touches the HTTP proxy, force-stream and gRPC paths, and it needs a design discussion. It is a follow-up.
+
+A design review confirmed this approach and found two things I then built in: the decision ID has to rotate for the coordinated setup, and a decode EPP in an active mode whose scope only covers decode pods fails closed on a headerless request, which has to be documented as a behavior change.
+
+## The fix
+
+```go
+// pkg/coordinator/pipeline/context.go
+func (rc *RequestContext) ClearRevisionDecision() {
+	delete(rc.downstreamHeaders, reqcommon.DisaggregatedRevisionHeaderKey)
+	rc.RevisionDecisionID = uuid.NewString()
+}
+```
+
+```go
+// pkg/coordinator/steps/prefill.go, recordPrefillOutcome
+if decodeRecomputesPrompt {
+	logger.Info("prefill returned no kv_transfer_params.remote_block_ids; decode will recompute the prompt", ...)
+	if reqCtx.EncodeFanout == 0 {
+		reqCtx.ClearRevisionDecision()
+	}
+}
+```
+
+In both `prefill.go` and `vllm_grpc.go` the `CaptureResponseHeaders` call moved above `recordPrefillOutcome`, otherwise the capture would undo the delete. The change is 8 files, 209 additions and 31 deletions, most of it tests. I also updated `docs/coordinator_architecture.md`, `docs/communication.md` and the screener README to say when decode arrives without the header and what an active-mode decode EPP needs.
+
+Not covered, and written into the PR: a real handoff followed by the revision vanishing, E/P/D where the pin stays after encode, a custom `revisionHeaderName`, and the force-stream fallback that drops a spent handoff but keeps the pin. The issue is still waiting for triage, so the commit says `Part of #5273` until the maintainer accepts the narrower scope.
+
+## Verification
+
+I wrote the tests first and ran them on unfixed code:
+
+| Test | Upstream main | With fix |
+|---|---|---|
+| `TestRevisionDecision_FlowFromPrefillToDecode/nixl_no_handoff` | revision still sent, same decision ID (fails) | no revision, new decision ID, other headers kept |
+| `.../nixl_handoff` | keeps revision and ID | keeps revision and ID |
+| `.../nixl_no_handoff_after_encode` | keeps revision | keeps revision |
+| Conditional-decode 412 row: "412 revision is released without a NIXL handoff" | revision sent (fails) | no revision |
+| `TestVLLMGRPC_PrefillMissingNIXLParamsReleasesRevision` | revision sent (fails) | no revision |
+
+An independent code review mutation-tested four guards: removing the ID rotation, removing the `EncodeFanout` gate, reverting the gRPC reorder, and clearing the whole header map. Each one made a test fail. Its doc findings, mainly sentences that stated the old "every phase shares a revision" rule, are fixed.
+
+Ran locally: `go test -race -count=1 ./pkg/coordinator/...`, `go vet`, gofmt, scoped `golangci-lint` and the security lint on the two changed packages (0 issues), `typos`, and the presubmit checks for boilerplate, review playbook, telemetry and latest tags. The full-repo lint timed out in my local container. Left to CI: full-repo lint and security lint, `govulncheck`, `make test-unit` in the builder image, hermetic integration and e2e. The tests check what the coordinator sends; the EPP drawing a fresh revision for a headerless decode rests on existing screener unit tests and code reading, not an end-to-end run.
+
+The PR is ready and will be opened upstream shortly.
+
+Separate finding, not verified and out of scope: the vLLM gRPC E/P/D decode may send no media when prefill and encode both ran.
+
+## Core concepts this exercised
+
+- **Pin only what actually depends on the pin.** The revision pin exists to protect a KV handoff. When there is no handoff, the pin only adds a way to fail.
+- **Clearing state, not skipping a write.** The revision could reach the context from more than one step, so deleting it at the decision point was more robust than not writing it in one place.
+- **Following a shared key through every consumer.** Dropping the header was not enough, because the decision ID let a coordinating EPP recover the old choice. Tracing every reader of that ID found the second half of the fix.
+- **Scoping a fix to what is proven.** I fixed the reported no-handoff case, kept the pin where encode output still depends on it, and listed the cases left open instead of reaching for a larger re-route design.
+- **Writing the behavior change down for reviewers.** Decode EPPs now see headerless requests in this case. The docs and the release note say which screener configuration fails closed on them.

@@ -1,0 +1,159 @@
+---
+title: "Streaming Looper final stages natively to OpenAI Responses clients in vLLM Semantic Router"
+description: "Made vLLM Semantic Router stream the final stage of a Looper decision natively to OpenAI Responses clients, with the public model name, the Router's own response id and stored turns for previous_response_id, instead of buffering the whole answer first."
+lede: "vLLM Semantic Router could already stream the last stage of a multi-model Looper answer to Chat clients, but a streaming request to /v1/responses always waited for the full answer before its first byte. Two small gates caused it. The hard part was lifting them without changing any buffered fallback, without leaking the backend's model name, and without turning a backend that ignores stream: true into a 502."
+project: "vLLM Semantic Router"
+repository: "vllm-project/semantic-router"
+repositoryUrl: "https://github.com/vllm-project/semantic-router"
+issueNumber: "#7579"
+contributionType: "Feature"
+technicalArea: "LLM request routing / streaming protocol translation"
+status: "PR Open"
+prMerged: false
+date: "2026-12-14"
+complexity: "Hard"
+impact: 9
+issueUrl: "https://github.com/vllm-project/semantic-router/issues/7579"
+prUrl: "https://github.com/vllm-project/semantic-router/pull/8918"
+stack:
+  - "Go"
+  - "Envoy ExtProc"
+  - "OpenAI Responses API"
+  - "Server-Sent Events"
+  - "Kubernetes (Kind E2E)"
+highlight: "Streamed multi-model Looper answers natively to OpenAI Responses clients instead of buffering them"
+shortSummary: "buildLooperRequest forced IsStreaming=false for every Responses request and shouldStreamLooperFinalStage only admitted Chat ingress, so every streaming /v1/responses request on a Fusion decision buffered. Moved the override onto the buffered branch so every fallback stays the same, admitted OpenAIResponsesV1 through one helper, named the requested model instead of the provider's on Responses Looper streams, and taught the bridge to turn a Chat backend's single JSON answer into the stream. Tests failed first on main, race runs clean, live Kind E2E left to CI."
+concepts:
+  - "Moving a guard to where the decision is known"
+  - "Reusing an existing codec path instead of building a new one"
+  - "Scoping a fix so other paths stay byte-identical"
+  - "Probing the edge case a reviewer suggests"
+  - "Being explicit about what is a proof and what is a guard"
+---
+
+## Context: Looper decisions and the final stage
+
+[vLLM Semantic Router](https://github.com/vllm-project/semantic-router) is an Envoy ExtProc router that sits in front of LLM backends and picks a model for each request. Some decisions use a **Looper** algorithm, which calls several models in stages. Fusion, for example, asks a panel of models and then a synthesis model writes the final answer.
+
+The Router could already stream that final synthesis stage natively to OpenAI Chat clients, so a Chat user saw tokens while the synthesis model was still writing. [Issue #7579](https://github.com/vllm-project/semantic-router/issues/7579), part of a streaming epic, asked for the same on the OpenAI Responses API (`POST /v1/responses` with `stream: true`), including stateful `previous_response_id` sessions, with the public model name and the Router's own `response.id` kept intact.
+
+## Symptom: every Responses stream buffered
+
+I wrote a repro test that sends the same Fusion request with `stream: true` once as Chat and once as Responses:
+
+```
+openai.chat.v1:      looperReq.IsStreaming=true  eligibility=eligible  shouldStream=true
+openai.responses.v1: looperReq.IsStreaming=false eligibility=ineligible_buffering_required reason="non_streaming_request" shouldStream=false
+```
+
+A streaming Responses client always went through the buffered Looper path and got its first byte only after the whole synthesis had finished.
+
+![Before: buildLooperRequest sets IsStreaming to false for every Responses request, the stage is classified non_streaming_request and runs buffered, and the first byte arrives after full synthesis. After: the override only runs on the buffered branch, the streaming gate admits OpenAIResponsesV1, the final stage streams native response events, and the reply carries the public model and the Router's resp_ id, with the completed turn stored.](/images/semantic-router-7579/responses-stream.svg)
+
+## Root cause: two gates
+
+1. `buildLooperRequest` in `pkg/extproc/req_filter_looper.go` set `streaming = false` whenever `isResponseAPIRequest(reqCtx)` was true. The Looper then classified the stage as `non_streaming_request`. The override predates native Looper streaming. It existed so the Responses codec could check target capabilities on the complete result.
+2. `shouldStreamLooperFinalStage` in the same file returned false for any `SourceFormat` other than `OpenAIChatV1`.
+
+To see how much was missing beyond the gates, I lifted both in a scratch branch and ran a Responses stream through the request and response handlers with a Chat synthesis backend. Most of it already worked: the existing Chat to Responses stream codec emitted native `response.*` events chunk by chunk, kept the Router-owned `response.id` and `previous_response_id`, stored the completed turn, skipped an aborted one, and streamed tool-call argument deltas. Two things did not:
+
+- **The backend's model name leaked.** `response.created`, `response.completed` and the stored object said `provider/judge-v2` instead of the requested model, because `responseStreamContext` in `processor_res_semantic_stream.go` sets `PreferProviderModel: true`. Chat avoids this with a public stream filter that only exists for Chat to Chat.
+- **A backend that ignores `stream: true` became a 502.** `bridgeBufferedResponsesBody` only bridges a single JSON answer whose `object` is `"response"`, not a Chat completion. With the gates lifted, a setup that worked when buffered would start failing.
+
+## Constraints
+
+- **Buffered fallbacks must not change.** Ratings, Escalate, ReMoM, Workflows, Fusion with an `OutputContract`, and streaming switched off all rely on the Responses override today.
+- **Chat Looper streams must not change.** Their model naming, replay snapshot and tracing were out of scope.
+- **Non-Looper Responses behavior is a non-goal** in the issue, so any bridge change had to apply only to Looper streams.
+- **A parallel PR (#7581) edits the same gate**, so the diff there had to stay small.
+
+## Design
+
+The original maintainer hint on the epic was to match the entrypoint namespace to the ingress API. I checked it first: `api: chat` already serves Chat, Responses and Messages, so no change was needed there, and I said so in the PR.
+
+**Rejected: keep the override except for streaming Fusion.** This was the first proposal. A design review pointed out that Fusion with an `OutputContract` would then buffer with `IsStreaming=true` and render through the stream codec instead of the buffered renderer, and that the eligibility check would live in two places.
+
+**Rejected: delete the override.** Ratings on a Responses stream then returns a 500 (`TestRatingsResponsesIngressPreservesCapabilityGate`), and every algorithm's internal hops change.
+
+**Rejected: turn off `PreferProviderModel` for every Looper stream.** That also changes the Chat replay snapshot model and the `gen_ai.response.model` span.
+
+**Rejected: leave the JSON bridge for later.** That would regress a working buffered setup the moment streaming is on, and the issue explicitly says to retain it.
+
+**Chosen:** build the Looper request with the client's real streaming flag, make the streaming decision, and apply the Responses override only on the buffered branch. Admit Responses through one small helper. Prefer the public model only on Responses Looper streams. Extend the bridge to a Chat completion, only for Looper streams.
+
+## The fix
+
+The override moved from `buildLooperRequest` to the buffered branch of `handleLooperExecution`, after the streaming decision:
+
+```diff
+ 	r.logLooperStreamingFallbackIfRequested(ownership, reqCtx, request, decision)
++	if isResponseAPIRequest(reqCtx) {
++		looperReq.IsStreaming = false
++	}
+ 
+ 	resp, errorResponse := r.executeLooper(ctx, looperReq, decision, request.Model, reqCtx)
+```
+
+```go
+func looperStreamsSourceFormat(format llmprotocol.WireFormat) bool {
+	return format == llmprotocol.OpenAIChatV1 || format == llmprotocol.OpenAIResponsesV1
+}
+```
+
+In `responseStreamContext`, the provider model is now preferred unless this is a Looper stream to a Responses client:
+
+```go
+PreferProviderModel: !ctx.LooperStreamingActive || target != llmprotocol.OpenAIResponsesV1,
+```
+
+The bridge was the part that grew. My first version fed frames in the client's format into the decoder for the backend's format, which ended in `stream_incomplete`. It now encodes the stand-in stream in the backend's own format, with `include_usage` set so the synthesis usage is not lost, and the normal client stream translates it. For the existing Responses-backend case that gives identical bytes.
+
+In the first review, a maintainer asked for the bridge to accept a Chat completion without `object` and to require a `choices` array instead. Before adding that, I probed the naive version: accepting any body with no `object` turned an HTTP 200 `{"error": ...}` body into a 200 SSE `event: error` stream. The check now looks like this:
+
+```go
+if ctx.LooperStreamingActive && source == llmprotocol.OpenAIChatV1 {
+	return (probe.Object == "" || probe.Object == "chat.completion") &&
+		bytes.HasPrefix(bytes.TrimSpace(probe.Choices), []byte("["))
+}
+return probe.Object == "response"
+```
+
+The PR also adds a sentence to `website/docs/api/router.md` on which model a natively streamed Looper reply names, and two E2E cases: `looper-fusion-streaming-responses` (paced time to first token, public model and `resp_` id, reading the stored turn back, a `previous_response_id` follow-up, tool-call deltas, Replay totals and trace) and `looper-fusion-streaming-responses-cancellation` (an aborted stream returns 404 on `GET /v1/responses/{id}`).
+
+The same review asked me to drop the extra `/v1/responses` route manifest the issue had suggested, since the Router rewrites the path and answers `GET /v1/responses/{id}` itself. CI also showed that `looper-fusion-synthesis-trace` expected a "trace dropped" warning on the Responses stream. Only the buffered path emits that warning; a native stream never renders the trace, same as native Chat, and Replay still keeps it. I changed the case to expect the native behavior and added one line to the Fusion docs saying so.
+
+Left out on purpose and disclosed in the PR: on Responses Looper streams, `gen_ai.response.model` and the Replay snapshot now name the public alias rather than the provider model. Fixing that properly needs the codec to carry the provider model separately. A missing `status` on streamed `function_call` items in the buffered encoder is a separate bug, out of scope.
+
+## Verification
+
+The tests in the new `req_filter_looper_responses_streaming_test.go` were written before the fix:
+
+| Test | What it checks | On main |
+|---|---|---|
+| `TestLooperResponsesStreamingDeliversNativeEventsWithPublicIdentity` | Native `response.*` deltas, public model in every event and the stored object, Router id, `previous_response_id` | Fail |
+| `TestLooperResponsesStreamingDeliversToolCallDeltas` | `function_call_arguments.delta` and `done` | Fail |
+| `TestLooperResponsesStreamingNeverPersistsAnIncompleteStream` | A stream that ends early is not stored | Fail |
+| `TestLooperResponsesStreamingHonorsStoreFalse` | `store: false` is not persisted | Fail |
+| `TestLooperResponsesStreamingBridgesABufferedChatAnswer` | A Chat JSON answer, with and without `object`, becomes the stream | Fail |
+| `TestLooperResponsesStreamingBridgesABufferedResponsesAnswer` | The existing Responses-backend bridge still works | Fail |
+| `TestLooperResponsesStreamingKeepsABufferedChatErrorAFailure` | A 200 Chat error body stays a 502 | Guard |
+| `TestLooperResponsesStreamingOutputContractStaysBuffered` | Fusion with an `OutputContract` renders as before | Pass (guard) |
+
+The Responses row of the existing gate table flipped from false to true. I am careful about which of these prove the change. The `OutputContract` test passes on main and only guards the fallback. The 200 error-body test fails if the `choices` check is removed, which I checked by removing it. What proves the moved override is `TestRatingsResponsesIngressPreservesCapabilityGate`, which now sets `IsStreaming=false` on its hand-built request the way production does. An independent code review also reverted each piece of the fix and confirmed a test failed each time.
+
+Ran locally on macOS, no GPU:
+
+- The targeted `go test ./pkg/extproc/` run over the Looper, Responses and bridge tests: pass, also with `-race -count=3`
+- `go test` on `pkg/extproc`, `pkg/looper`, `pkg/protocolcodec`: pass, except tests that fail the same way on a clean upstream main on this machine (macOS x509 wording and local environment)
+- `make check`, `make config-schema-check`, `make build-e2e`, `make test-e2e-unit` (207/207), golangci-lint on the changed packages: 0 issues
+- gitleaks on the branch before pushing: no leaks
+
+I did not run the Kind-based looper E2E profile locally. On the first CI run both new E2E cases passed, and `looper-fusion-synthesis-trace` failed on the old warning check described above. The profile needs another CI run with the review changes.
+
+## Core concepts this exercised
+
+- **Moving a guard to where the decision is known.** The override was correct for buffered execution but ran before the Router knew whether it would stream. Moving it after the streaming decision fixed the bug without touching any fallback.
+- **Reusing an existing codec path instead of building a new one.** A scratch experiment showed the Chat to Responses stream codec already handled events, ids, storage and aborts, so the real work shrank to two gates, a model name and a bridge.
+- **Scoping a fix so other paths stay byte-identical.** The model naming and the Chat bridge apply only to Looper streams to Responses clients, which kept Chat streams and non-Looper Responses unchanged, as the issue required.
+- **Probing the edge case a reviewer suggests.** Trying the looser check first showed it would turn a provider error into a 200 stream, which is why the final check requires a `choices` array.
+- **Being explicit about what is a proof and what is a guard.** Saying which tests fail on main, which only guard a fallback, and what is left to CI keeps the PR's claims honest for the reviewer.
