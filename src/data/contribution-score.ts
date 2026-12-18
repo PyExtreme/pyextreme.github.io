@@ -6,6 +6,7 @@ type Contribution = CollectionEntry<'contributions'>;
 const statusPoints: Record<Contribution['data']['status'], number> = {
 	Merged: 35,
 	'Upstream Recognised': 28,
+	Approved: 30,
 	'PR Open': 20,
 	Implementation: 8,
 	Reproduced: 6,

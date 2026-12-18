@@ -6,7 +6,7 @@ import ContactPanel from '../../components/ContactPanel.astro';
 import { site } from '../../data/site';
 
 const contributions = await getCollection('contributions', ({ data }) => !data.draft);
-const merged = contributions.filter((c) => c.data.prMerged || c.data.status === 'Upstream Recognised').length;
+const merged = contributions.filter((c) => c.data.prMerged || c.data.status === 'Upstream Recognised' || c.data.status === 'Approved').length;
 const repositories = new Set(contributions.map((c) => c.data.repository)).size;
 
 const stats = [

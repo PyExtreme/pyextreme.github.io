@@ -7,7 +7,7 @@ import ContributionCard from '../../components/ContributionCard.astro';
 import { byScore } from '../../data/contribution-score';
 
 const contributions = (await getCollection('contributions', ({ data }) => !data.draft)).sort(byScore);
-const merged = contributions.filter((c) => c.data.prMerged || c.data.status === 'Upstream Recognised').length;
+const merged = contributions.filter((c) => c.data.prMerged || c.data.status === 'Upstream Recognised' || c.data.status === 'Approved').length;
 const open = contributions.filter((c) => !c.data.prMerged && c.data.status === 'PR Open').length;
 const repositories = new Set(contributions.map((c) => c.data.repository.split('/')[0])).size;
 const stats = [
@@ -17,7 +17,7 @@ const stats = [
 	{ value: repositories, label: 'Repositories' },
 ];
 
-const isMerged = (c: (typeof contributions)[number]) => c.data.prMerged || c.data.status === 'Merged' || c.data.status === 'Upstream Recognised';
+const isMerged = (c: (typeof contributions)[number]) => c.data.prMerged || c.data.status === 'Merged' || c.data.status === 'Upstream Recognised' || c.data.status === 'Approved';
 const statusOptions = [
 	{ value: 'All', label: 'All', count: contributions.length },
 	{ value: 'Merged', label: 'Merged', count: contributions.filter(isMerged).length },
@@ -100,7 +100,7 @@ const complexityOptions = ['Hard', 'Medium', 'Simple'].filter((level) => contrib
 		const cards = Array.from(list.querySelectorAll<HTMLElement>('.contribution'));
 		const ranked = [...cards];
 		const state: Record<string, string> = { status: 'All', complexity: 'All', order: 'top' };
-		const merged = (card: HTMLElement) => /^(Merged|Upstream Recognised)$/.test(card.dataset.status ?? '');
+		const merged = (card: HTMLElement) => /^(Merged|Approved|Upstream Recognised)$/.test(card.dataset.status ?? '');
 		const matchesStatus = (card: HTMLElement) => {
 			if (state.status === 'All') return true;
 			if (state.status === 'Merged') return merged(card);
