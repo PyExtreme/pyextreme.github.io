@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 330" width="760" height="330" role="img" aria-labelledby="t d" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title id="t">A session returning to a Router replica, before and after</title>
+<desc id="d">One session served by Router A, then Router B, then A again. Before: on the third turn A reads its own stale copy with 1 instruction, so the decision model misses instruction 2 and the shared memory ends with 2 instructions. After: A compares its copy with the shared one, the copy with more instructions wins, A sees both earlier instructions and the shared memory ends with 3.</desc>
+<style>.bg{fill:#fcfcfb}.ink{fill:#0b0b0b}.ink2{fill:#52514e}.box{fill:#f3f2ef;stroke:#d6d5d0}.bad{fill:#fbe9e5;stroke:#d0452b}.good{fill:#e6effa;stroke:#2a78d6}.badt{fill:#b3361f}.goodt{fill:#1f5fae}.mono{font-family:ui-monospace, SFMono-Regular, Menlo, monospace}.line{stroke:#9b9a95;fill:none}.arrow{fill:#9b9a95}@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.ink{fill:#ffffff}.ink2{fill:#c3c2b7}.box{fill:#24241f;stroke:#3d3d38}.bad{fill:#3a201b;stroke:#ef6a4f}.good{fill:#1b2a3d;stroke:#3987e5}.badt{fill:#ef8a73}.goodt{fill:#79acef}.line{stroke:#6f6e69}.arrow{fill:#6f6e69}}</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 0 L8 4 L0 8 z"/></marker></defs>
+<rect class="bg" x="0" y="0" width="760" height="330" rx="8"/>
+<text class="ink" x="40" y="34" font-size="17" font-weight="600">A returning session keeps every instruction</text>
+<text class="ink2" x="40" y="54" font-size="12.5">One session, three instructions, served by Router A, then B, then A again</text>
+<text class="ink" x="40" y="114" font-size="14" font-weight="600">Before</text>
+<text class="ink2 mono" x="40" y="132" font-size="11">own copy first</text>
+<rect class="box" x="170" y="85" width="160" height="70" rx="6"/>
+<text class="ink" x="250" y="107" font-size="13" font-weight="600" text-anchor="middle">Turn 1 on A</text>
+<text class="ink2 mono" x="250" y="126" font-size="11" text-anchor="middle">starts instr 1</text>
+<text class="ink2 mono" x="250" y="143" font-size="11" text-anchor="middle">shared: 1</text>
+<line class="line" x1="330" x2="368" y1="120" y2="120" marker-end="url(#a)"/>
+<rect class="box" x="370" y="85" width="160" height="70" rx="6"/>
+<text class="ink" x="450" y="107" font-size="13" font-weight="600" text-anchor="middle">Turn 2 on B</text>
+<text class="ink2 mono" x="450" y="126" font-size="11" text-anchor="middle">reads shared: 1</text>
+<text class="ink2 mono" x="450" y="143" font-size="11" text-anchor="middle">shared: 2</text>
+<line class="line" x1="530" x2="568" y1="120" y2="120" marker-end="url(#a)"/>
+<rect class="bad" x="570" y="85" width="160" height="70" rx="6" stroke-width="1.5"/>
+<text class="badt" x="650" y="107" font-size="13" font-weight="600" text-anchor="middle">Turn 3 on A</text>
+<text class="badt mono" x="650" y="126" font-size="11" text-anchor="middle">reads own copy: 1</text>
+<text class="badt mono" x="650" y="143" font-size="11" text-anchor="middle">shared: 2, lost</text>
+<line class="line" x1="40" x2="730" y1="186" y2="186" stroke-width="1"/>
+<text class="ink" x="40" y="246" font-size="14" font-weight="600">After</text>
+<text class="ink2 mono" x="40" y="264" font-size="11">more instr. wins</text>
+<rect class="box" x="170" y="217" width="160" height="70" rx="6"/>
+<text class="ink" x="250" y="239" font-size="13" font-weight="600" text-anchor="middle">Turn 1 on A</text>
+<text class="ink2 mono" x="250" y="258" font-size="11" text-anchor="middle">starts instr 1</text>
+<text class="ink2 mono" x="250" y="275" font-size="11" text-anchor="middle">shared: 1</text>
+<line class="line" x1="330" x2="368" y1="252" y2="252" marker-end="url(#a)"/>
+<rect class="box" x="370" y="217" width="160" height="70" rx="6"/>
+<text class="ink" x="450" y="239" font-size="13" font-weight="600" text-anchor="middle">Turn 2 on B</text>
+<text class="ink2 mono" x="450" y="258" font-size="11" text-anchor="middle">reads shared: 1</text>
+<text class="ink2 mono" x="450" y="275" font-size="11" text-anchor="middle">shared: 2</text>
+<line class="line" x1="530" x2="568" y1="252" y2="252" marker-end="url(#a)"/>
+<rect class="good" x="570" y="217" width="160" height="70" rx="6" stroke-width="1.5"/>
+<text class="goodt" x="650" y="239" font-size="13" font-weight="600" text-anchor="middle">Turn 3 on A</text>
+<text class="goodt mono" x="650" y="258" font-size="11" text-anchor="middle">own 1 &lt; shared 2</text>
+<text class="goodt mono" x="650" y="275" font-size="11" text-anchor="middle">shared: 3</text>
+</svg>

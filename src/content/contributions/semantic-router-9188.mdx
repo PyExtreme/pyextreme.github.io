@@ -1,0 +1,126 @@
+---
+title: "Keeping every instruction when a session returns to a vLLM Semantic Router replica"
+description: "A fix so a session that moves between Router replicas and comes back reads the shared routing memory instead of its stale local copy, without losing the local copy when a shared write fails."
+lede: "vLLM Semantic Router keeps a per-session routing memory that several replicas share through Redis. When a session went to replica A, then B, then back to A, A routed from its own stale copy and then overwrote B's instruction in the shared store. The maintainer's hint pointed at the write path, but by the time a write runs the stale summary has already reached the decision model, so the fix had to move to the read."
+project: "vLLM Semantic Router"
+repository: "vllm-project/semantic-router"
+repositoryUrl: "https://github.com/vllm-project/semantic-router"
+issueNumber: "#9188"
+contributionType: "Bug fix"
+technicalArea: "LLM request routing / session memory"
+status: "Upstream Recognised"
+prMerged: false
+date: "2026-12-18"
+complexity: "Medium"
+impact: 11
+issueUrl: "https://github.com/vllm-project/semantic-router/issues/9188"
+prUrl: "https://github.com/vllm-project/semantic-router/pull/9299"
+stack:
+  - "Go"
+  - "Redis"
+  - "miniredis"
+  - "Envoy ExtProc"
+highlight: "Read-side fix so a session returning to a Router replica keeps every instruction"
+shortSummary: "sessionMemo.get returned a replica's local copy of the routing memory without reading the shared store, so after A, B, A the decision model on A saw 1 instruction instead of 2 and the shared memory ended with 2 instead of 3. openRoutingMemory now reads both copies and keeps the local one only when it has seen more instructions or the shared copy is unreadable. The maintainer agreed with the read-side approach on the issue and assigned it; four miniredis tests cover the bounce, a tool loop, a lost shared write and a Redis outage, each mutation-checked."
+concepts:
+  - "Fixing the read, not only the write"
+  - "Monotonic counters as a merge rule"
+  - "Designing for a failed shared write"
+  - "Keeping the cheap path for write-once data"
+  - "Mutation checks for defensive branches"
+---
+
+## Context: routing memory shared across replicas
+
+[vLLM Semantic Router](https://github.com/vllm-project/semantic-router) is an Envoy ExtProc router that picks a model backend for each LLM request. For agent sessions it keeps a **routing memory**: how many instructions the session has started, which decision each one matched and what the decision model answered. Before routing a new instruction, the Router summarises that memory for the decision model, for example `Active task (2 instructions) ... opened with ...`.
+
+A deployment usually runs several Router replicas behind a load balancer, so the memory lives in two places: a process-local memo on each replica and a shared copy in Redis or Valkey. The same memo type also caches write-once entries such as tool-call ids and reasoning blocks. [Issue #9188](https://github.com/vllm-project/semantic-router/issues/9188) reported that a session moving between replicas lost an instruction.
+
+## Symptom: A, B, then A again
+
+I reproduced it with a miniredis test that gives each "replica" its own process memo and runs one session on A, then B, then A:
+
+1. A: no copy anywhere, starts instruction 1, writes shared = 1 and keeps local = 1.
+2. B: no local copy, reads shared = 1, starts instruction 2, writes shared = 2.
+3. A: finds its own local copy (1), so the decision model reads `Active task (1 instruction)` and never sees instruction 2. It then starts what it counts as instruction 2 and writes it over B's.
+
+On unchanged main the test failed on both halves: the third decision saw 1 instruction instead of 2, and the shared memory ended with 2 instructions instead of 3. The same pattern in a tool loop counted 2 requests instead of 3.
+
+![One session served by Router A, then B, then A. Before, A's third turn reads its own stale copy with 1 instruction and the shared memory ends at 2. After, A compares its copy with the shared one, the shared copy with more instructions wins, and the shared memory ends at 3.](/images/semantic-router-9188/replica-return.svg)
+
+## Root cause: a local hit never looks at the shared store
+
+`sessionMemo.get` in `pkg/extproc/session_memo.go` returns a local hit immediately and only reads the shared store on a local miss. That is right for tool-call ids and reasoning blocks, which are written once per key. Routing memory is the one memo whose value under a key keeps changing across requests, so a local hit can be stale as soon as another replica has served the session.
+
+The write side then made it worse. `routingMemoryRequest.store` in `session_routing_memory.go` skips the shared write only when the stored memory has strictly more instructions. A's stale memory plus one new instruction equals B's count, so the guard let it through and B's instruction was replaced.
+
+## Constraints
+
+- **The read is what the decision model sees.** The issue's expected behavior was that the third instruction sees the second one's outcome. Any fix limited to `store()` runs after the stale summary has already been used.
+- **A failed shared write must not lose work.** The shared store can be down or a SET can fail. A replica that has seen more than Redis has must keep routing from its own copy, which is what the existing `PutSessionMemo` contract promises.
+- **Write-once memos stay cheap.** Tool-call ids and reasoning blocks should not pay a Redis read on every hit.
+- **No new tie-break on clocks.** `LastAt` is set per replica to the current time when an instruction begins, so it cannot order two replicas' copies.
+- **Existing guarantees stay.** `TestALateWriteDoesNotRollTheMemoryBack`, where a late write from an earlier turn must not roll the memory back, had to keep passing.
+
+## Design
+
+**Chosen: reconcile both copies when the routing memory is opened.** A new `loadRoutingMemory` reads the local and the shared copy, decodes each once, and keeps the local copy only when it has strictly more instructions or the shared copy is unreadable. Otherwise the shared copy wins and refreshes the local one, after the comparison. The rule is the same one `store()` already uses, the instruction count only ever goes up, and the code base already had the same shape in `openResponseThread` and in `newerSharedRouterSessionSnapshot` in `sessiontelemetry`.
+
+**Rejected: read shared first, fall back to local.** Simpler, and a design review found the problem with it: after a failed SET or during a Redis outage, the replica throws away its newer local copy. A probe showed an instruction count dropping from 3 to 2.
+
+**Rejected: shared-first inside the generic `sessionMemo.get`.** It fixes routing memory but adds a Redis GET to every tool-call id and reasoning block lookup, which never change.
+
+**Rejected: fix only `store()`, as the issue's first hint suggested.** Treating an equal count with an older `LastAt` as newer never fires, because beginning an instruction sets `LastAt` to now. Changing the guard to `>=` breaks the up to three `store()` calls one request makes at the same count. And the decision model still reads the stale summary.
+
+I posted the reproduction and this approach on the issue before writing code. The maintainer agreed the reconcile belongs where the routing memory is opened, that `sessionMemo.get` should stay unchanged, and that a write-side guard alone cannot fix the stale summary. They also listed the cases the regression tests should assert, assigned the issue to me and marked it in progress. Equal counts with different histories are not merged; the shared copy wins, as agreed on the issue.
+
+## The fix
+
+`session_memo.go` splits the shared read out of `get` into a pure `getShared`, so `get` keeps its local-first behavior for every other memo. The routing memory then opens through one new function:
+
+```go
+func loadRoutingMemory(key sessionMemoKey, ttl time.Duration, now time.Time) (*sessionpolicy.Memory, bool, error) {
+	local, hasLocal := routerRoutingMemories.getLocal(key, ttl, now)
+	shared, hasShared := routerRoutingMemories.getShared(key, ttl)
+	if !hasShared {
+		if !hasLocal {
+			return nil, false, nil
+		}
+		memory, err := sessionpolicy.Decode([]byte(local.value))
+		return memory, true, err
+	}
+	memory, err := sessionpolicy.Decode([]byte(shared.Value))
+	if hasLocal {
+		if own, ownErr := sessionpolicy.Decode([]byte(local.value)); ownErr == nil && (err != nil || own.Instructions > memory.Instructions) {
+			return own, true, nil
+		}
+	}
+	routerRoutingMemories.putLocal(key, shared.Value, shared.Model, ttl, now)
+	return memory, true, err
+}
+```
+
+The trade-off is one Redis GETEX per routing-memory request on a local hit. The session memory docs already describe "One read per request", so they did not need to change. In all, 3 files, +152/-6.
+
+## Verification
+
+The repro test was written first and failed on main. The final set, all with miniredis and a separate process memo per replica:
+
+| Test | What it checks | On main |
+|---|---|---|
+| `TestASessionReturningToARouterKeepsEveryInstruction` | A, B, A: the third decision sees `Active task (2 instructions)`, a late usage write from B's turn rolls nothing back, a fresh replica reads 3 | fails (1 seen, 2 stored) |
+| `TestAToolLoopReturningToARouterCountsEveryTurn` | Tool turns of one instruction on A, B, A count 3 requests | fails (2) |
+| `TestALostSharedWriteKeepsTheRoutersOwnMemory` | Shared copy rolled back after turn 2; the replica keeps its newer copy | passes |
+| `TestARouterKeepsItsOwnMemoryWhileTheSharedStoreIsDown` | Redis errors for turns 2 and 3; A routes from its own copy and keeps it once Redis is back | passes |
+
+The last two pass on main because they guard the "local wins" branch, so I checked them by mutation: with that branch removed they fail, storing 2 instructions instead of 3 and instead of 4. With the `store()` guard removed, the A, B, A test fails as well. For the outage test, miniredis `SetError` kept it at 0.12s; closing the server instead made it take 42s because go-redis retries.
+
+Ran locally on macOS: `go test ./pkg/extproc ./pkg/sessionpolicy ./pkg/sessiontelemetry`, the targeted tests with `-race`, `make config-schema-check`, and `make check` (codespell, pre-commit, golangci-lint with 0 issues). `make test-semantic-router` failed the same handful of tests with and without the change on my machine, such as `TestFallbackHTTPDispatchTrustsTheBackendCA/system_roots` and three gzip subtests; I confirmed them on a clean base. The Valkey storage integration test needs a real Valkey and the E2E profiles need a cluster, so both are left to CI. An independent code review approved it with small suggestions, which I took. Side finding: the compaction continuity memo has the same stale-local pattern, out of scope here.
+
+## Core concepts this exercised
+
+- **Fixing the read, not only the write.** The visible harm was a wrong summary sent to the decision model. A write-side guard would have kept the count right and still routed on stale context.
+- **Monotonic counters as a merge rule.** The instruction count only increases, so "more instructions wins" orders two replicas' copies without trusting their clocks.
+- **Designing for a failed shared write.** The simpler shared-first read lost work during an outage. Keeping the local copy when it is ahead is what makes the fix safe when Redis is not.
+- **Keeping the cheap path for write-once data.** The extra Redis read is paid only by the one memo that changes, not by tool-call ids and reasoning blocks.
+- **Mutation checks for defensive branches.** Tests that pass on main prove nothing on their own. Removing the branch and watching them fail shows they guard it.
