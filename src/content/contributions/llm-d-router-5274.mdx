@@ -8,12 +8,13 @@ repositoryUrl: "https://github.com/llm-d/llm-d-router"
 issueNumber: "#5274"
 contributionType: "Bug fix"
 technicalArea: "LLM request routing / SGLang gRPC response handling and prefix cache"
-status: "Reproduced"
-prMerged: false
+status: "Merged"
+prMerged: true
 date: "2026-12-14"
 complexity: "Medium"
 impact: 10
 issueUrl: "https://github.com/llm-d/llm-d-router/issues/5274"
+prUrl: "https://github.com/llm-d/llm-d-router/pull/5442"
 stack:
   - "Go"
   - "gRPC"
@@ -21,7 +22,7 @@ stack:
   - "Envoy ext_proc"
   - "SGLang"
 highlight: "Traced why a failed SGLang gRPC request kept its prefix-cache entries to two separate causes"
-shortSummary: "On llm-d-router's SGLang gRPC route, a GenerateStreamItem error item was skipped, so a failed request ended as a success and the approx-prefix producer kept its 10 prefix blocks. I reproduced it with the reporter's end-to-end test (both error arms fail, both controls pass) and found a second cause: responseFailed returns early on a non-natural end before it reads the status. The planned fix scans SGLang gRPC frames in the response handler, the pattern maintainers asked for in an earlier PR, and checks the status first in responseFailed. It passed a design review; implementation is next."
+shortSummary: "On llm-d-router's SGLang gRPC route, a GenerateStreamItem error item was skipped, so a failed request ended as a success and the approx-prefix producer kept its 10 prefix blocks. I reproduced it with the reporter's end-to-end test (both error arms fail, both controls pass) and found a second cause: responseFailed returns early on a non-natural end before it reads the status. The fix scans SGLang gRPC frames in the response handler, the pattern maintainers asked for in an earlier PR, and checks the status first in responseFailed. It passed a design review and was merged upstream in PR #5442."
 concepts:
   - "Finding every cause before fixing one"
   - "Following the maintainers' chosen pattern"
