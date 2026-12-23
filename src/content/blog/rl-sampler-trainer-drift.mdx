@@ -3,7 +3,7 @@ title: "When the sampler and the trainer disagree: drift in RL post-training, me
 description: "RL fine-tuning samples with vLLM and trains with PyTorch, and the two never compute quite the same probabilities. I built GRPO-style RL on Qwen3-0.6B with five off-policy corrections, implemented the new SeqSC centering from its equations, and measured how much drift real stacks have and what it does to training."
 lede: "Modern RL post-training uses two engines: a fast inference engine to generate samples and a training engine to compute gradients. They load the same weights but disagree slightly on every probability, so the model is trained on samples from a policy that is not quite itself. This post explains where that drift comes from, why it can quietly stop learning, how the corrections work, and what happened when I tested them on one GPU."
 date: "2026-12-12"
-updated: "2026-12-13"
+updated: "2026-12-23"
 tags:
   - "Reinforcement learning"
   - "GRPO"
@@ -38,7 +38,7 @@ Everything here, including the failed runs, used about **$13 of spot GPU time** 
 6. Why a second random seed can matter more than the method you are testing.
 7. Four engineering mistakes that each cost me a GPU run, so they do not cost you one.
 
-As in my [previous post](/blog/looped-transformers-self-speculative-decoding/), I wrote a prediction down before each experiment and then explained the gap. Some of the predictions were wrong, and those are flagged.
+Like my [post on looped transformers](/blog/looped-transformers-self-speculative-decoding/), this one follows the order of the work, including the runs that failed.
 
 ## Part 1: the ideas you need
 
@@ -131,7 +131,7 @@ The test: give every sample the same constant advantage. A correct method must p
 | TOPR (A > 0 / A &lt; 0) | 1.4e-1 / 5.2e-2 | ~0 / 6.6e-2 | ~0 |
 
 - **SeqSC removes drift exactly for every method**, to about 1e-16 in float64.
-- **Token SC is exact only for per-token weights.** For Seq-TIS it makes drift **3× worse** than no centering at all. I predicted it would help a little. The paper reports the same direction in accuracy.
+- **Token SC is exact only for per-token weights.** For Seq-TIS it makes drift **3× worse** than no centering at all. The paper reports the same direction in accuracy.
 - The top-k approximation is exact only when the top-k holds most of the probability. With a top-2 out of 5 tokens on the toy, it is not exact, which is why I logged the top-128 mass on every real step.
 
 This became the strongest test in the suite: 95 tests run on a laptop in about 2 seconds, and the core one checks the paper's main theorem to 1e-12 for every method, both advantage signs and two mismatch strengths.
@@ -150,7 +150,7 @@ One NVIDIA L4, vLLM 0.35 in bf16 as the sampler, the PyTorch trainer in fp32 wit
 | weight noise σ = 0.02 | 0.0101 | 19% |
 | weight noise σ = 0.05 | 0.0886 | 77% |
 
-My prediction was that kernel differences alone would be in the 0.01 range. They were 10× smaller. **On this stack, the first-order risk is quantized serving, not kernel differences**: FP8 weights add 7× the baseline drift. If you plan to serve RL rollouts in FP8 to save money, measure the KL first.
+Kernel and precision differences alone are tiny. **On this stack, the first-order risk is quantized serving, not kernel differences**: FP8 weights add 7× the baseline drift. If you plan to serve RL rollouts in FP8 to save money, measure the KL first.
 
 To reproduce the paper's stress test, I injected noise into the sampler's weights and picked σ = 0.05, which gives KL 0.09, slightly harsher than the paper's hardest 0.6B setting (0.063).
 
@@ -174,7 +174,7 @@ Eval accuracy at step 199, greedy decoding with clean weights on 256 held-out pr
 
 The collapse rule is the paper's: training accuracy over the last 5% of steps falls below half of its smoothed peak. Only uncorrected GSPO collapsed. Its training accuracy peaked at 11.7% around step 14 and ended at 2.7%.
 
-What surprised me is what it looked like. I expected a blow-up: NaNs, a gradient spike, a loss going wild. Instead the **gradient norm shrank tenfold** and the KL to the sampler *fell*. Once training accuracy is near 3%, almost every group of 8 answers is all wrong, so every advantage is zero and there is nothing to learn from. The run did not crash. It just stopped learning, and nothing in the loss curve said so.
+It did not look like a blow-up. There were no NaNs and no gradient spike. Instead the **gradient norm shrank tenfold** and the KL to the sampler *fell*. Once training accuracy is near 3%, almost every group of 8 answers is all wrong, so every advantage is zero and there is nothing to learn from. The run did not crash. It just stopped learning, and nothing in the loss curve said so.
 
 Two practical takeaways:
 

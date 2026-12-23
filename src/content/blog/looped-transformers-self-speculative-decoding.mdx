@@ -3,6 +3,7 @@ title: "Looped transformers and self-speculative decoding: building one and meas
 description: "One set of weights that can think shallow or deep, and drafts its own tokens. I built a looped transformer from scratch on a laptop, then ran a real 1.4B looped model on one GPU: 1.7× faster decoding with no draft model, and a KV-cache bill that shows when you should not use one."
 lede: "A looped transformer runs the same layers several times instead of stacking new ones, so you get depth without extra parameters and can choose how much compute to spend on each call. Its early loops can also act as its own draft model for speculative decoding. This post builds the idea from first principles, shows where my first attempt went wrong, and measures the result against standard models on accuracy, speed, memory and cost."
 date: "2026-12-11"
+updated: "2026-12-23"
 tags:
   - "Looped transformers"
   - "Speculative decoding"
@@ -33,7 +34,7 @@ The whole project, including four smoke runs, cost about **$3.90 of GPU time**.
 4. How self-speculative decoding works, and how to build it so the output is provably unchanged.
 5. How to compare a new architecture fairly: same parameters, same compute and same quality.
 
-I wrote this the way I learned it. For each experiment I wrote down a prediction before running anything, then explained the gap between the guess and the result. Where I was wrong, I say so, because those were the parts I learned the most from.
+The post follows the order of the work: the idea, the experiment, the result, and then why it came out that way. The run that failed is included, because its causes are the most useful part.
 
 ## Part 1: the three ideas you need
 
@@ -125,7 +126,7 @@ To compare fairly, I trained three models for 3,000 steps each (24.6M tokens). A
 | loop | 4 (1 prelude + 2 shared core + 1 coda) | 8 at 3 loops | |
 | std8 | 8 | 8 | same **compute** as the looped model at 3 loops |
 
-My prediction before running: the looped model would land between std4 and std8 on loss, closer to std8.
+The question is where the looped model lands. If looping pays off, its loss should fall between std4 and std8.
 
 ### Run 1: the loops did nothing
 
@@ -155,7 +156,7 @@ The fixes: injection now *adds* to the state and starts at zero, the final exit 
 | loop | 8 | 18 | 4.26M | 2.306 | 230 |
 | std8 | n/a | 8 | 7.35M | **2.117** | 536 |
 
-The loops now change the state substantially (52%, 34%, 26%), but my prediction was still wrong:
+The loops now change the state substantially (52%, 34%, 26%), but the looped model does not land between the two baselines:
 
 - Loss improves only from 1 to 2 loops, then gets *worse* past the depth used in training. You cannot buy more quality just by looping longer.
 - The looped model is **worse than std4 at every depth**, despite the same parameters and up to twice the compute.
@@ -252,7 +253,7 @@ On about 21,000 tokens Ouro generated across maths, code, SQL and prose, I measu
 
 Numbers, punctuation and whitespace are settled at 1 loop 93 to 95% of the time. The start of a word needs depth most (79% settled at 1 loop), because that is where the content gets chosen.
 
-**This is the result I found most interesting.** One loop agrees with four loops on about 87% of tokens, yet scores 23% on GSM8K instead of 76%. The few tokens it gets wrong are the ones that matter, and in a maths problem one wrong number ruins everything after it. You cannot just run 1 loop. But this is exactly what speculative decoding is good at: cheap drafts are right most of the time, and the full model catches the rest.
+**This is the most interesting result here.** One loop agrees with four loops on about 87% of tokens, yet scores 23% on GSM8K instead of 76%. The few tokens it gets wrong are the ones that matter, and in a maths problem one wrong number ruins everything after it. You cannot just run 1 loop. But this is exactly what speculative decoding is good at: cheap drafts are right most of the time, and the full model catches the rest.
 
 Ouro also has a learned **exit gate** that is meant to decide when a token has had enough loops. Compared with the depth each token actually needed, it would run more loops than necessary on 96% of tokens and exit too early on 1%. Its correlation with real need is weak (Spearman 0.29). Adaptive depth from the gate would not save much. Speculation does not need to know in advance which tokens are hard; it just checks.
 
@@ -345,7 +346,7 @@ Speculation with greedy decoding does not change accuracy, so the self-spec rows
 2. **Depth is a dial, but the model's own gate cannot turn it.** Most tokens need one loop, the important few need four, and the exit gate cannot tell which is which. Speculation sidesteps the problem by checking instead of predicting.
 3. **Looping saves parameters, not time or KV memory.** Count layer passes, not layers.
 4. **Measure in the setting you will serve in.** Eager PyTorch at batch 1 reversed one of my conclusions. CUDA graphs fixed it.
-5. **Write the prediction down first.** I was wrong about the small model twice, and each wrong guess pointed at exactly what to investigate next.
+5. **Give each claim its own baseline.** One model matched on parameters and one matched on compute is what made it clear that looping did not pay off at small scale.
 
 ## What is still open
 

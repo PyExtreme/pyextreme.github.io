@@ -1,0 +1,242 @@
+---
+title: "An agent that rewrites its own harness, and how much of the gain was luck"
+description: "I built a loop where one model reads another model's failures and edits its prompt, tools, control flow, skills and memory, with no weight updates. It gained 14 points on held-out questions. Then I took away a shortcut, found the loop was keeping noise, and rebuilt the accept rule until a kept edit could be trusted."
+lede: "You can make an agent better without training it: change its prompt, its tools, or the steps it follows. You can also let another model do that editing, in a loop. This post builds such a loop from scratch, shows what it learned, and spends most of its time on the harder question of whether an improvement is real."
+date: "2026-12-23"
+tags:
+  - "AI agents"
+  - "Self-improving agents"
+  - "Evaluation"
+  - "vLLM"
+  - "HotpotQA"
+prerequisites: "What an LLM agent with tools does (think, call a tool, read the result, repeat) and what a train/validation/test split is for. The statistics are explained as they come up."
+---
+
+import EvolveLedger from '../../components/explainers/EvolveLedger.astro';
+
+**TL;DR**
+
+- I let one model (Qwen3-8B) improve the **harness** of a smaller agent (Qwen3-1.7B): its prompt, tools, control flow, skills and memory. No weights changed.
+- The first run looked great: **+14.4 ± 2.9 F1 points** on 300 held-out questions. Much of it came from a shortcut, making search return nearly the whole corpus.
+- With the shortcut closed, the loop **kept noise**. One kept edit changed the agent's prompt on 1 of 100 questions, yet 24 of 100 answers changed and the score rose 4.4 points.
+- It took three versions of the accept rule to fix this. The most useful change was a **confirm split**: re-test every winner on fresh questions. **Seven edits passed validation and one survived.**
+- That one edit held up on test: **+7.9 ± 2.6 points**. It shows three sentences per search hit instead of one, and tells the agent to cross-check its answer.
+
+All of it cost about **$5 of spot GPU time** on one NVIDIA L4. Each setting was run once, so treat the comparisons between settings as directional.
+
+## What you will learn
+
+1. What a harness is, and how to turn it into data that another model can edit safely.
+2. How a propose, test, keep-or-rollback loop works.
+3. Four ways such a loop fools itself: benchmark shortcuts, no-op edits, repeated proposals, and winner's curse.
+4. How to build an accept rule that resists each one.
+5. What limits the loop once you can trust it.
+
+## Part 1: the ideas you need
+
+### The harness is everything except the weights
+
+An agent is a model plus the code around it. That code decides what the prompt says, what tools exist, how much of each result the model sees, and when to stop. This is the **harness**, and changing it can change the score a lot with the same model inside.
+
+To let a model edit it safely, I put everything editable into one JSON object, a **genome**. This is part of the starting one:
+
+```json
+{
+  "system_prompt": "You answer questions that need facts from two Wikipedia paragraphs...",
+  "architecture": "react",
+  "max_steps": 6,
+  "tools": {"search": {"k": 3, "snippet_sents": 1}, "open": {"enabled": true}},
+  "skills": [],
+  "memory": []
+}
+```
+
+Five kinds of edit are allowed:
+
+| Kind | What it changes |
+|---|---|
+| **Prompt** | system prompt, answer style, worked examples |
+| **Tools** | how many search hits, how many sentences per hit, step budget |
+| **Control flow** | `react` (think and act), `plan` (write a plan first), or `verify` (a second call checks the answer) |
+| **Skills** | short named procedures, added always or when a keyword appears |
+| **Memory** | short lessons, recalled when their keys match the question |
+
+The editor never writes code. It returns a small list of operations, such as "set `snippet_sents` to 3", and each one is checked against limits before anything runs. The parent genome is never modified, so rollback is free.
+
+### The task
+
+The benchmark is [HotpotQA](https://arxiv.org/abs/1809.09600). Each question comes with 10 Wikipedia paragraphs, and you need two of them to answer. My agent cannot see the paragraphs. It can `search` them, which returns the top hits with a short snippet each, or `open` one in full. The score is **F1**, the word overlap between its answer and the correct one.
+
+Here is a real failure from the starting agent, shortened:
+
+```text
+Question: who has written more than 100 books, Yaşar Kemal or Avram Noam Chomsky?
+
+Action: search[Who has written more than 100 books]
+Action: open[Noam Chomsky]
+        "... He is the author of over 100 books on topics such as linguistics ..."
+Thought: The paragraph states that Noam Chomsky is the author of over 100 books.
+Action: finish[Yes]
+```
+
+It found the right fact and then answered a different question. A 1.7B model fails in many ways like this, which leaves room to improve.
+
+### The loop
+
+Each iteration does five things:
+
+1. Run the current best harness on 100 **train** questions.
+2. Show the **meta-agent** the harness, its scores, the recent edits and their results, and 6 failed episodes with the correct answers.
+3. The meta-agent replies with a diagnosis and 1 to 3 edits.
+4. Score the edited harness on 100 different **validation** questions.
+5. Keep it if it wins by enough. Otherwise roll back.
+
+After the last iteration, the starting harness and the final one are both scored on 300 **test** questions.
+
+"By enough" needs a definition. Both harnesses answer the same questions, so I take the F1 difference on each one and average them. The **standard error** says how much that average would wobble with a different set of 100 questions. My first rule was: keep an edit if it gains at least 1 point and at least one standard error. That is a low bar, and most of this post is about what got over it.
+
+## Part 2: the first run, and the shortcut it found
+
+Fifteen iterations took 31 minutes. Three edits were kept:
+
+| | Validation F1 | Test F1 | Model calls per question |
+|---|---|---|---|
+| Starting harness | 37.8 | 40.2 | 3.2 |
+| Final harness | 60.1 | 54.5 | 4.3 |
+| Gain | +22.3 | **+14.4 ± 2.9** | |
+
+The test gain is about five standard errors, so it is real. Two things about it still need explaining.
+
+**The validation gain is much bigger than the test gain.** Fifteen attempts were judged on the same 100 questions, and the winners are partly the ones that got lucky on those questions. About a third of the validation gain did not carry over.
+
+**The loop found a shortcut.** Here is what each kept edit did to search:
+
+| Iteration | Hits per search | Sentences per hit | Also added |
+|---|---|---|---|
+| start | 3 | 1 | |
+| 5 | 5 | 2 | `verify` control flow, a checking skill |
+| 9 | 7 | 3 | another checking skill |
+| 14 | **10** | **5** | another checking skill |
+
+There are only 10 paragraphs. Ten hits of five sentences returns almost all of the text on every search. That does help this agent on this benchmark, but in a real search system it means "paste the whole database into the prompt".
+
+The loop did nothing wrong. It optimised the score I gave it. **If your benchmark has a shortcut, an automated optimiser is a good way to find it**, so set limits on purpose.
+
+## Part 3: close the shortcut, and see what is left
+
+Next I capped search at 3 hits and asked which part of the harness matters most. Six runs of 10 iterations each: one could use all five kinds of edit, and the other five could use only one kind each.
+
+I ran this three times, fixing the loop in between. Every square below is one proposal. Start with Version 1, then step through.
+
+<EvolveLedger />
+
+### Version 1 kept noise
+
+No run had a clear test gain, and the kept edits explain why.
+
+**The memory run kept an edit that did almost nothing.** It added two lessons with keys like "title" and "content_match". Lessons are recalled only when their keys match the question, and these matched 1 validation question in 100. On the other 99, the agent's prompt was identical to before. Yet 24 of 100 answers changed, and F1 went from 36.6 to 41.0.
+
+How can the same prompt give a different answer at temperature 0? A GPU server groups requests into batches, and the grouping changes the order of floating-point additions, which changes the last digits of the result. When two tokens are nearly tied, that is enough to flip the choice, and everything after it changes too. My standard error covered the choice of questions. It did not cover the same harness scoring differently twice. The clue was already there: the untouched starting harness scored 37.8 in Part 2 and 36.6 here.
+
+**The skills run kept a harmful edit.** One skill said: "Verify that all entities in the answer match the gold answer's entities." The agent has no access to the gold answer. The meta-agent had seen that phrase in the failure reports and copied it into the instructions. Validation went up 4.6 points and test went **down 4.2**.
+
+**Two runs never tested their own idea.** The prompt-only and control-flow-only runs kept proposing tool edits, which were refused: 6 of 10 and 9 of 10 proposals. I had not told the meta-agent about the restriction. Those runs measured my instructions, not prompts or control flow.
+
+### Version 2 fixed that and opened a new hole
+
+Four changes:
+
+- **Score the parent again every iteration**, and require the gain to be at least twice the noise between two scorings of the same harness.
+- **Refuse no-op edits.** Compare the exact prompt and settings for each validation question before and after. If none change, refuse. If some change, re-score only those.
+- **State the rules** in the meta-agent's prompt.
+- **Refuse any text that mentions the gold answer.**
+
+Re-scoring showed how large the noise is. Across 76 re-runs of an unchanged harness on all 100 questions in Versions 2 and 3, the score moved by **1.7 points on average and 5.9 at most**. The edits Version 1 kept had gained 2 to 5 points.
+
+The run with all five kinds of edit now had a clear test gain, **+6.1 ± 2.5**. But the control-flow run kept an edit worth −0.1 on test, and its log shows how:
+
+| Attempt | Same edit: switch to `verify` | Result |
+|---|---|---|
+| 1 | +2.3 | rolled back |
+| 2 | +2.3 | rolled back |
+| 3 | +3.7 | **kept** |
+
+The edited harness's score was cached, but the parent was re-scored each time. So each repeat was a fresh draw against a fresh bar. On the third try the parent happened to reproduce its old score exactly, measured noise came out as zero, and the bar vanished. **An edit that fails can win by being proposed again.** The tools run did the same thing.
+
+### Version 3 confirms every winner
+
+Three more changes:
+
+- **Refuse repeats.** A harness that was already tested in the run is not tested again.
+- **Pool the noise estimate** over every re-run so far, so one lucky match cannot set it to zero.
+- **Add a confirm split.** An edit that passes validation is scored again on 100 fresh questions, and must pass the same rule there.
+
+Seven edits passed validation. This is what the fresh questions said:
+
+| Run | Validation gain | Gain on fresh questions | |
+|---|---|---|---|
+| all five | +5.8 | +0.7 | rejected |
+| **all five** | **+8.4** | **+7.1** | **kept** |
+| skills | +9.8 | +4.0 | rejected |
+| skills | +4.0 | 0.0 | rejected |
+| skills | +6.4 | +0.9 | rejected |
+| skills | +5.0 | −3.5 | rejected |
+| skills | +4.2 | +3.0 | rejected |
+
+Every one of them shrank. This is the **winner's curse**: if you try many things, measure each with noise and pick the best score, you pick partly for luck. The largest validation gain in the table, +9.8, was one of the rejected ones.
+
+The survivor scored **+7.9 ± 2.6** on test, from 40.0 to 47.9. It is small enough to read in full:
+
+```text
+tools.search.snippet_sents: 1 -> 3
+add skill "cross_verify" (always on):
+  "Before finishing, ensure the answer is confirmed by at least two distinct
+   search results or open paragraphs. If conflicting, prioritize the source
+   with the most context."
+```
+
+It resembles the first run's result without the shortcut: show more of each hit, and check before answering. It keeps about half of the original +14.4.
+
+## Part 4: what the loop could and could not find
+
+**Rewriting the prompt never helped.** Across the three versions, the prompt-only runs tested 21 new prompts, answer styles or worked examples. None passed validation, and the worst lost 15 points. That is specific to this small model and this meta-agent, but it is a useful warning, because the prompt is often the first thing people tune.
+
+**The winning edit needed two kinds of change.** Longer snippets alone (the tools run) and checking skills alone (the skills run) did not pass in Version 3. Only the run allowed to combine them found the pair. With one run each, this is a hint, not a result.
+
+**The bottleneck moved from judging to proposing.** In Version 3, 15 of 60 proposals repeated a harness that was already tested. The control-flow run has only three settings. It tried `verify`, lost, and proposed it 9 more times, even though its prompt said repeats are refused. Once the accept rule was strict, it became obvious how narrow the search was.
+
+## Part 5: mistakes that cost a GPU launch
+
+The two models ran as two vLLM servers on one 24 GB GPU. Three launches died at startup before the first run worked.
+
+- **Give each server an explicit KV cache size** (`--kv-cache-memory`). Sharing the GPU by fraction also has to cover CUDA graphs and warmup. One attempt came up short by 0.15 GiB.
+- **Lower `--gpu-memory-utilization` on the second server anyway.** vLLM still checks free memory against that fraction at startup, even when the cache size is set by hand.
+- **A readiness check must also check that the process is alive.** Mine polled the health endpoint for 15 minutes on a server that had died after 5.
+
+## Lessons I would pass on
+
+1. **Score the same system twice before you compare two systems.** If the score moves by 2 points on its own, a 2-point gain means nothing.
+2. **Temperature 0 is not deterministic on a batched server.** Plan for it.
+3. **Check that an edit changes something.** Comparing the rendered prompts is cheap and catches a whole class of fake wins.
+4. **Confirm winners on questions that played no part in picking them.** This was the most useful single change, and it only costs extra when something passes.
+5. **Log every proposal, not only the kept ones.** The repeated-proposal bug was visible only in the rejected rows.
+6. **Watch what leaks from the optimiser's view into the agent's.** Mine saw the gold answers and wrote instructions about them.
+
+## What is still open
+
+- **More runs.** Each run was done once, with one random seed. The loop's own luck is not measured.
+- **A fresh test set.** The same 300 test questions scored every version, and I changed the loop after seeing Versions 1 and 2. All arms in Part 3 also share one scoring of the starting harness. The final edit deserves a check on questions no version has touched.
+- **Better exploration.** The loop always builds on the current best. The [Darwin Gödel Machine](https://arxiv.org/abs/2505.22954) keeps an archive and branches from older agents too. That, plus showing the meta-agent every harness it has tried, is the next step. I have not run it yet.
+- **Code edits.** Letting the meta-agent write new control flow, instead of choosing from three options.
+
+## Where this sits in the field
+
+[ADAS](https://arxiv.org/abs/2408.08435) has a meta-agent write new agents in code. [GEPA](https://arxiv.org/abs/2507.19457) evolves prompts by reflecting on failures, and keeps a set of candidates that are good at different tasks instead of one best. [ACE](https://arxiv.org/abs/2510.04618) studies how to grow an agent's context without it collapsing over repeated rewrites. My loop is much smaller than any of these. It is a test bench for one question they all face: when the loop says an edit helped, did it?
+
+## Further reading
+
+- Yao et al. 2022, [*ReAct*](https://arxiv.org/abs/2210.03629), for the think-and-act loop the agent uses.
+- Yang et al. 2018, [*HotpotQA*](https://arxiv.org/abs/1809.09600), for the benchmark and its question types.
+- Hu, Lu and Clune 2024, [*Automated Design of Agentic Systems*](https://arxiv.org/abs/2408.08435).
+- Agrawal et al. 2025, [*GEPA*](https://arxiv.org/abs/2507.19457), the section on reflective prompt mutation.
+- Zhang et al. 2025, [*Darwin Gödel Machine*](https://arxiv.org/abs/2505.22954), on why an archive beats keeping only the current best.
