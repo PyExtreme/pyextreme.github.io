@@ -8,8 +8,8 @@ repositoryUrl: "https://github.com/vllm-project/semantic-router"
 issueNumber: "#4392"
 contributionType: "Bug fix"
 technicalArea: "LLM request routing / Envoy ExtProc streaming"
-status: "PR Open"
-prMerged: false
+status: "Merged"
+prMerged: true
 date: "2026-12-09"
 complexity: "Hard"
 impact: 11
@@ -158,7 +158,7 @@ Ran locally on macOS:
 
 Not run locally: the kind E2E (`make verify PROFILE=streaming`) is left to CI. There is no agentgateway E2E in the repo since it was removed, so the agentgateway side rests on unit tests modeled on its ext_proc source plus the raw Envoy E2E. I have not run agentgateway live.
 
-The fix is committed on a branch and the claim comment is on the issue. The PR is not open yet.
+The fix is merged upstream in [PR #8387](https://github.com/vllm-project/semantic-router/pull/8387).
 
 Side finding, out of scope: outside full duplex, response trailers still get a request body reply from `processUnknownRequest`.
 
