@@ -1,0 +1,127 @@
+---
+title: "Catching a frozen worker on idle MoE data-parallel ranks in vLLM's /health_generate"
+description: "A fix so vLLM's /health_generate readiness probe stops reporting an idle MoE data-parallel rank as ready while one of its worker processes is frozen, without running a forward pass outside the DP wave."
+lede: "With an MoE model and data parallelism, vLLM's /health_generate stayed 200 on an idle server after a worker process was frozen with SIGSTOP. The rank skipped its probe on purpose, because a dummy forward outside a DP wave can deadlock against its peers. The fix had to reach every worker without running a forward, and stay out of the way while elastic EP rescales."
+project: "vLLM"
+repository: "vllm-project/vllm"
+repositoryUrl: "https://github.com/vllm-project/vllm"
+issueNumber: "#76730"
+contributionType: "Bug fix"
+technicalArea: "LLM inference / readiness probes and data-parallel engine core"
+status: "PR Open"
+prMerged: false
+date: "2026-12-24"
+complexity: "Medium"
+impact: 12
+issueUrl: "https://github.com/vllm-project/vllm/issues/76730"
+prUrl: "https://github.com/vllm-project/vllm/pull/77449"
+stack:
+  - "Python"
+  - "vLLM"
+  - "PyTorch"
+  - "CUDA"
+  - "pytest"
+highlight: "Made vLLM's readiness probe catch a frozen worker on idle MoE data-parallel ranks"
+shortSummary: "On idle MoE data-parallel ranks, vLLM's DPEngineCoreProc._probe_forward was a deliberate no-op, so /health_generate answered 200 without contacting any worker and missed a frozen one. The probe now runs the existing synchronize_device RPC on every worker, with no forward pass and no DP wave, and skips it while elastic EP prepares to scale. A new test with real worker processes fails on main and passes with the fix, and on a 4x A10G machine the reporter's DP2 x TP2 SIGSTOP setup went from 200 after 20.1s to 503 probe_timeout after 5.0s."
+concepts:
+  - "Readiness vs liveness probes"
+  - "Data-parallel MoE wave lockstep"
+  - "Collective RPC timeouts"
+  - "Narrow fixes that state their limits"
+  - "Fault injection with real processes"
+---
+
+## Context: a readiness probe for multi-GPU serving
+
+[vLLM](https://github.com/vllm-project/vllm) serves LLMs over an OpenAI-compatible HTTP API. Load balancers and Kubernetes use two endpoints to decide where traffic goes. `/health` only says the engine processes are alive. `/health_generate` is the readiness probe: it asks each engine rank whether it can still do work, and answers 503 with a reason when one cannot.
+
+With data parallelism (DP), each rank is a separate engine core process with its own worker processes, one per GPU in its tensor-parallel (TP) group. For dense models the ranks are independent. For MoE models they are not: expert-parallel layers need every rank in the same forward step, so the ranks run in lockstep "waves", and an idle rank runs dummy batches to keep its busy peers company.
+
+When a rank is idle, `check_health_generate` in `vllm/v1/engine/core.py` normally calls `_probe_forward()`, which runs one dummy forward pass on every worker. A frozen or broken worker makes that probe time out or fail. [Issue #76730](https://github.com/vllm-project/vllm/issues/76730) reported that this did not happen for MoE models with DP.
+
+## Symptom: 200 while a worker is frozen
+
+The reporter froze one TP worker with `SIGSTOP` on an idle MoE server with DP > 1, and `/health_generate` kept answering 200. Any load balancer reading that endpoint would keep sending requests to a rank that cannot serve them.
+
+I first reproduced the engine side on CPU with a mocked executor. A dense engine core calls the probe and raises. A DP engine core returns OK and never calls it:
+
+```text
+EngineCoreProc: raised TimeoutError('worker cannot run a forward'), probe_forward called=True
+DPEngineCoreProc: <EngineHealthState.OK: 'ok'>, probe_forward called=False
+```
+
+Later I ran the reporter's setup on a rented 4x A10G GPU machine: PowerMoE-3b with 2 layers and dummy weights, DP=2, TP=2, `SIGSTOP` on the second TP worker of rank 1 while idle, polling `/health_generate?timeout_s=5`. On main it was still 200 after 20.1s.
+
+![Before: the probe reaches EngineCore_DP1, whose _probe_forward is a no-op, so the frozen TP1 worker is never asked and the endpoint still answers 200 after 20.1 seconds. After: the engine core runs synchronize_device on both workers, TP1 never replies, and the endpoint answers 503 probe_timeout for rank 1 after 5.0 seconds.](/images/vllm-76730/idle-moe-probe.svg)
+
+## Root cause: a no-op chosen on purpose
+
+`DPEngineCoreProc._probe_forward` overrides the dense probe with an empty body. Its docstring says why: a dummy batch there would run outside the DP wave and could deadlock against a peer's wave collectives. So an idle MoE DP rank answered the probe from its own busy loop and never contacted a worker. That only proves the engine core loop is not wedged.
+
+This was a deliberate trade-off, not an oversight. An earlier merged PR (#60505) chose liveness-only for MoE DP, a test case pins it, and the serving docs describe it. The gap is that "the loop answers" says nothing about the workers behind it.
+
+## Constraints
+
+- **No forward outside the wave.** Any probe that runs a model step on one MoE rank alone risks the deadlock the no-op was written to avoid.
+- **No generate-style probe.** The issue suggested a one-token request through the DP wave. Earlier discussion (#36960) rejected generate probes because they queue behind user traffic and give false 503s, and it would need scheduler priority, deduplication across frontends and Rust frontend changes.
+- **Elastic EP.** The server keeps serving while elastic expert parallelism prepares to scale, and during that time workers can be in transfers that wait on peers. A probe that waits on every worker could hang or report a false failure then.
+- **Reversing a deliberate choice in core code.** My first recon ended in a no-go until a design was settled, so I explained the approach on the issue before writing code.
+
+## Design
+
+**Chosen: wait for every worker, with no forward.** `_probe_forward` on a DP rank runs the existing `synchronize_device` RPC through `collective_rpc` on every worker, with `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS` as the timeout. Every worker has to reply, and each one waits for its queued device work, so a frozen worker gives `probe_timeout` in the same call and a pending CUDA fault on an idle MoE rank gives a 503 as well. `_finish_pause` already makes the same call on idle MoE ranks, so this is a known-safe operation there. It is about 6 lines in `core.py` with no wire or Rust change.
+
+Rejected:
+- **Start an empty DP wave from the probe.** About 40 lines in `core.py`. A rank in the probe's wave could deadlock against a peer that is inside a cross-rank control RPC, and a kubelet probe could trigger that at any time. A design review also found that `execute_dummy_batch` only waits for the output rank and never syncs the device, so a frozen non-output worker could still be missed.
+- **One-token generation probe.** Best fidelity, but it queues behind users and needs a maintainer decision on scheduler and frontend changes.
+- **`executor.check_health()`.** One line, but it has no device sync, so it misses latent CUDA faults.
+
+What it does not do: prove that a forward pass or a cross-rank collective works. The PR, the code comment and the docs say so, and the PR references the issue instead of closing it. A stuck worker can now block that rank's busy loop for up to the timeout, the same as a dense rank's probe already does.
+
+## The fix
+
+```diff
+     def _probe_forward(self) -> None:
+-        """Liveness only: the reply proves the busy loop is not wedged.
++        """Only wait for the workers and their queued device work.
+
+         A dummy batch here would run outside the DP wave and could deadlock
+         against a peer's wave collectives.
+         """
++        # Elastic EP prepares while serving, and its transfers can wait on peers.
++        if self.eep_scaling_state is None:
++            self.model_executor.collective_rpc(
++                "synchronize_device", timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
++            )
+```
+
+The `/health_generate` docs now say that idle MoE DP ranks check that every worker answers and its queued GPU work finishes, that this does not cover a forward pass or communication between ranks, and that the check is skipped while elastic EP prepares to scale. On the reporter's setup the probe now answers:
+
+```text
+{'status': 'not_ready', 'reason': 'probe_timeout', 'message': 'Health check timed out after 5s (engine ranks: [1])', 'engine_ranks': [1], 'timeout_s': 5.0} after 5.0s, /health 200
+after SIGCONT: /health_generate 200, completions 200
+```
+
+## Verification
+
+I wrote the unit test first. `test_moe_dp_probe_detects_frozen_worker` builds a real `MultiprocExecutor` over two worker processes that load no model, suspends the second one (the worker whose output the engine does not read), and expects the probe to raise `TimeoutError`. It also checks that the probe is skipped during elastic EP prepare and passes again after the worker resumes. On main it failed with `DID NOT RAISE TimeoutError`.
+
+An independent code review asked for two changes before the PR: use the real executor with a stub worker instead of a hand-built one that could hang on a startup failure, and suspend the process with `psutil` instead of a timed fault. Both went in.
+
+| Test | Main | With fix | Where |
+| --- | --- | --- | --- |
+| `tests/v1/engine/test_async_llm_health.py` | 1 failed, 9 passed | 10 passed | Mac CPU, and again on the GPU machine |
+| `tests/v1/executor/test_multiproc_executor.py` | | 18 passed | Mac CPU |
+| `test_ready_multi_gpu.py` (new `test_moe_frozen_worker_while_idle`, latent CUDA fault test extended to MoE) | 2 failed, 4 passed | 6 passed | 4x A10G |
+| Reporter's DP2 x TP2 `SIGSTOP` repro | 200 after 20.1s | 503 `probe_timeout` at 5.0s, recovers after `SIGCONT` | 4x A10G |
+| `tests/v1/engine/test_engine_core.py` | 71 passed, 7 failed | same 7 fail | 4x A10G |
+
+The unit and executor tests ran locally on a Mac with `VLLM_TARGET_DEVICE=cpu`. The multi-GPU readiness tests and the reporter's repro need GPUs, so I ran them end to end on a rented 4x A10G GPU machine before opening the PR. On main, the two new MoE cases fail because `/health_generate` never leaves 200. The 7 `test_engine_core.py` failures are the same on main and the fix: six cuDNN library loading errors on that machine image and `test_engine_core_tp`. Pre-commit passes except `ty`, which fails on macOS in files this change does not touch. Upstream CI is still pending.
+
+## Core concepts this exercised
+
+- **Liveness is not readiness.** A loop that answers proves only the loop. The probe has to reach the parts that do the work, here every worker process.
+- **Respect why the no-op exists.** The deadlock risk was real, so the fix asks the workers something that needs no wave instead of forcing a forward pass.
+- **Pick the narrowest check that closes the gap.** An existing RPC, already used on the same idle path, covered frozen workers and pending device faults in about 6 lines.
+- **Say what the fix does not cover.** The docs and PR state that forward and cross-rank failures are still out of scope, and the issue stays open for them.
+- **Test with real processes and real faults.** Suspending an actual worker process behind the real executor showed the failure on main, and the GPU run confirmed it on the reporter's own setup.

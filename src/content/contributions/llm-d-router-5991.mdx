@@ -1,0 +1,93 @@
+---
+title: "Reporting idle capacity when two llm-d-router flow control features are combined"
+description: "A bug report with a failing Go test and a two-replica simulation showing that llm-d-router's peer-demand holdback gates a dynamicBudget share that the peer replica is not allowed to use, so those slots stay empty."
+lede: "Two llm-d-router features each make sense alone: one gives every router replica a fixed share of each model server, the other makes a replica hold back low-priority work while a peer has high-priority work queued. Together, the held-back slots go to nobody, because the peer is already capped at its own share. The hard part was proving the loss was real and measuring it honestly, after my first simulation turned out to be counting queue rejections."
+project: "llm-d"
+repository: "llm-d/llm-d-router"
+repositoryUrl: "https://github.com/llm-d/llm-d-router"
+issueNumber: "#5991"
+contributionType: "Bug report with reproduction"
+technicalArea: "LLM request routing / Flow control and multi-replica capacity"
+status: "Reproduced"
+prMerged: false
+date: "2026-12-24"
+complexity: "Medium"
+impact: 8
+issueUrl: "https://github.com/llm-d/llm-d-router/issues/5991"
+stack:
+  - "Go"
+  - "Redis"
+shortSummary: "Reported that with dynamicBudget on concurrency-detector and peer-demand-holdback-policy as the usage limit policy, gateBelow sets a replica's lower priority bands to 0 for a peer that cannot use the slots, since the peer is capped at its own requestShare. A failing flow control test shows a priority 0 request waiting until its TTL expires, and a two-engine run with redis-syncer showed 73% pool occupancy at a 45/15 client split, priority 0 completions falling from 424 to 16 and priority 10 unchanged (1113 vs 1114). Filed with a question to the owners on whether the combination is intended before writing a fix."
+concepts:
+  - "Interactions between independent policies"
+  - "Gating only helps if someone can use the slot"
+  - "Failing test plus a control case"
+  - "Checking a simulation for its own artifacts"
+  - "Asking before fixing a design question"
+---
+
+## Context: sharing model servers across router replicas
+
+The [llm-d router](https://github.com/llm-d/llm-d-router) is a Kubernetes inference gateway. Its endpoint picker (EPP) chooses a model server for each request, and its flow control layer queues requests in priority bands and only dispatches them when the pool has room. Large deployments run several EPP replicas in front of the same pods, so the replicas need some way to avoid overloading a pod together.
+
+Two features address that, and they live in different parts of the code:
+
+- **`dynamicBudget`** on `concurrency-detector` splits each pod's `maxConcurrency` across the live replicas. In `saturationdetector/concurrency/budget.go`, `requestShare` is `maxConcurrency` divided by the replica count (times `budgetOversubscription`, rounded up), and the replica count comes from the Redis syncer's active replicas. A replica cannot go past its share.
+- **`peer-demand-holdback-policy`** is a usage limit policy. When a peer replica reports higher priority work queued, `gateBelow` in `peerdemand/policy.go` sets this replica's lower bands to 0, so the high-priority work gets the room.
+
+I was going through flow control looking for gaps between features, and no issue or PR mentioned this combination. I filed it as [#5991](https://github.com/llm-d/llm-d-router/issues/5991).
+
+## Symptom: low-priority work waits and nothing uses the slots
+
+With both features on, a replica holds back its low-priority work for a peer that can't take the freed slots. The peer is already at its own `requestShare`, so its queued high-priority request stays blocked too. The lower band loses work and the higher band gets nothing back.
+
+![Two replicas split an endpoint with 4 slots. The peer runs its 2 and has a priority 10 request queued, blocked by its own requestShare. Peer demand makes gateBelow set this replica's priority 0 band to 0, so its 2 slots stay idle. In a two-engine run at 45/15 high-priority clients, occupancy was 73% with both features and at least 99% with either alone, priority 10 completions were 1113 vs 1114, and priority 0 fell from 424 to 16.](/images/llm-d-router-5991/stranded-share.svg)
+
+## Root cause: two limits that don't know about each other
+
+The holdback assumes that slots it frees can be used by the peer. That holds when the budget is not strictly divided: with `budgetOversubscription` above 1, or before the replica count is known. With a known replica count and oversubscription 1, each replica's share is fixed at 1/N of the pod, and the peer's share does not grow when this replica backs off. `gateBelow` doesn't look at the budget, so it gates anyway, and the flow control processor applies the 0 ceiling to this replica's lower bands.
+
+## Reproduction: a failing test with a control
+
+I wrote `TestPeerDemandHoldbackKeepsDynamicBudgetShare` in `pkg/epp/flowcontrol/integration_test.go`. It uses the real in-flight load producer, the real concurrency detector with `dynamicBudget`, and the real holdback policy, plus a small helper, `newProducerAndDetectorWithParams`, so the detector parameters can be passed in.
+
+Two replicas split one endpoint with 4 slots. The peer is running its 2 and has one priority 10 request queued. This replica is running nothing and has one priority 0 request.
+
+```
+go test ./pkg/epp/flowcontrol/ -run TestPeerDemandHoldbackKeepsDynamicBudgetShare
+```
+
+On main (`d7eb94f5f`) it fails with `request evicted from queue: request TTL expired`. The same test with no peer demand passes, so the holdback is what blocks it. The full package also passes under `-race` apart from the new test.
+
+## Measurement: how much capacity is lost
+
+A unit test shows the mechanism but not the cost. So I ran two real EPP engines with the shipped `redis-syncer` against fake pods: 4 pods with 16 slots each, every request holding a slot for exactly 1 s, 100 low-priority clients per replica, and a varying number of high-priority clients on each side.
+
+| High-priority clients A / B | Occupancy, both on | Priority 10 done: both / budget only | Priority 0 done: both / budget only |
+|---|---|---|---|
+| 60 / 0 | 49% | 752 / 752 | 16 / 784 |
+| 45 / 15 | 73% | 1113 / 1114 | 16 / 424 |
+| 40 / 20 | 81% | 1233 / 1227 | 16 / 310 |
+| 75 / 25 | 88% | 1352 / 1344 | 16 / 193 |
+
+With enough high-priority work on both sides (100/100) occupancy was back at 99%. Either feature alone stayed at 99% or more in every row. The 45/15 split gave 73% in all 50 repeats. The loss needs one replica with a high-priority backlog and another whose high-priority work does not fill its share; an even split lost nothing.
+
+My first simulation reported worse numbers. When I rechecked it, queue limits had defaulted to the pool's reported capacity, so full queues were rejecting requests and inflating the loss. I raised the limits, reran every row, and only reported the corrected numbers.
+
+## Proposed direction
+
+I asked the owners whether the two features are meant to be used together. If they are, one option is to skip the gate when shares are strictly divided (known replica count, oversubscription 1), since holding back only helps when the peer can take the slots. I also checked the obvious workaround: `budgetOversubscription` 2 brought the worst row back to 99%, but let other rows go to 123-199% occupancy, with up to 34 requests on a 16-slot pod. I offered a PR with the test and the fix once we agree on the approach, and have not written the fix yet.
+
+In the same pass I also asked a question on the kv-cache index rewrite in #4529 about a per-key cap dropping pods, which is a separate topic.
+
+## What is not verified
+
+The test is a Go unit test, and the measurement used fake pods and virtual time. I did not run it on Kubernetes, through Envoy, or against real model servers, and the issue says so. The project's full lint and presubmit run in a builder container that I did not run locally.
+
+## Core concepts this exercised
+
+- **Policies can be correct alone and wrong together.** Each feature did what it promised. The bug only exists where one's assumption (the peer can use the slot) is broken by the other's limit (the peer can't go past its share).
+- **Gating only pays off if someone can use what is freed.** Holding back work is a transfer. If the receiver is capped, it turns into idle capacity with no gain for anyone.
+- **Pair a failing test with a control.** The same test passing without peer demand shows the holdback is the cause, not the setup.
+- **Check a simulation for its own artifacts.** Default queue limits made my first numbers look worse than the real effect. Finding that before posting kept the report accurate.
+- **Ask before fixing a design question.** Whether the combination is supported is the owners' call, so the report leads with the question and one concrete option instead of a patch.

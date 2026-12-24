@@ -1,0 +1,109 @@
+---
+title: "Proposing that vLLM Semantic Router's session policy price work from the session's own records"
+description: "A feature proposal, backed by a request-path reproduction and an analysis of about 63k real agent instructions, showing that the session policy prices every instruction as 3 requests even though the session memory already records the real count."
+lede: "Before each instruction in an agent session, vLLM Semantic Router's session policy decides whether to keep the current model or move. It prices that choice as if every instruction takes 3 requests, while the session memory next to it records the real number. I showed on main that sessions with 1 and 40 requests per instruction get identical scores, and checked the constant against public agent traces, where the median is 2 but the mean is 8."
+project: "vLLM Semantic Router"
+repository: "vllm-project/semantic-router"
+repositoryUrl: "https://github.com/vllm-project/semantic-router"
+issueNumber: "#9894"
+contributionType: "Feature proposal with reproduction"
+technicalArea: "LLM request routing / session policy"
+status: "Reproduced"
+prMerged: false
+date: "2026-12-24"
+complexity: "Medium"
+impact: 7
+issueUrl: "https://github.com/vllm-project/semantic-router/issues/9894"
+stack:
+  - "Go"
+  - "Python"
+  - "Envoy ExtProc"
+  - "Agent traces"
+shortSummary: "sessionpolicy.Decide prices every keep or switch option with fixed priors of 3 requests, 1500 new tokens and 600 output tokens per instruction, while the session memory records each instruction's real requests and tokens. A request-path test on main showed sessions recorded at 1, 3, 17 and 40 requests per instruction get identical terms, and at a 60k prompt the 17 and 40 request sessions would keep their model if priced with their own count. On TraceLab (about 63k instructions) the median is 2 requests, the mean 8 and P90 17. Filed as a narrow issue under the accepted #8533, with a shadow-first scope."
+concepts:
+  - "Median versus mean in heavy-tailed workloads"
+  - "Using data the system already records"
+  - "Reproducing through the real request path"
+  - "Shadow mode before behavior change"
+  - "Quoting only numbers that hold up"
+---
+
+## Context: a router that decides mid-session
+
+[vLLM Semantic Router](https://github.com/vllm-project/semantic-router) sits in front of LLM backends as an Envoy external processor and picks a model for each request. For agent sessions (Claude Code, Codex and similar harnesses) it has a session policy in `pkg/sessionpolicy`. Before each new user instruction it asks a small question: keep the current model, raise the reasoning effort, move up to a stronger model, or move down to a cheaper one. Each option gets a utility, roughly expected quality value minus expected token cost, and the best one wins. The policy runs in observe mode in nine shipped recipes, and an apply mode lets it change the route.
+
+The parent work is [#8533](https://github.com/vllm-project/semantic-router/issues/8533), which is accepted and unassigned. Its apply step waits until the policy's priors are graded. This proposal is about the cost side of those priors: [#9894](https://github.com/vllm-project/semantic-router/issues/9894).
+
+## The gap: every instruction costs the same
+
+The token cost of an instruction is roughly the number of model requests it takes times the prompt size. In agent sessions that number varies a lot. A one-line answer is one request. A tool loop that reads files, runs tests and edits code can be dozens. The policy treats them all the same, so in a long loop a move to a pricier model looks cheaper than it is, and a move down looks less worthwhile than it is.
+
+![Four sessions whose memory records 1, 3, 17 and 40 requests per instruction all reach sessionpolicy.Decide, which prices every option at a fixed 3 requests of 1500 new and 600 output tokens. At a 60k prompt all four move up a model. Priced with each session's own count, the 1 and 3 request sessions would still move up and the 17 and 40 request sessions would keep the current model.](/images/semantic-router-9894/fixed-prior.svg)
+
+## Where it comes from in the code
+
+I read this at upstream `df276478a` and re-checked every line at `6d5b26617`:
+
+- `sessionpolicy.Decide` uses fixed priors: `RequestsPerInstr: 3, NewTokensPerRequest: 1500, OutputPerRequest: 600` (`pkg/sessionpolicy/policy.go`).
+- The token term is requests times (cached prefix at the cache-read price, plus new tokens at the input price, plus output at the output price). It is the same for every effort level of a model.
+- The session memory already stores `Requests`, `PromptTokens`, `CachedTokens`, `OutputTokens`, `CostMicroUSD` and `Effort` for each instruction (`pkg/sessionpolicy/memory.go`). `Decide` never reads them.
+- Only the value and margin of a decision can be configured (`pkg/extproc/session_policy_decision.go`), so an operator cannot tune the horizon either.
+
+Side finding, out of scope: `EvaluateCacheSwitch` has the same shape, with a default of 3 remaining turns.
+
+## Reproduction and data
+
+**Request path on main.** I wrote a Go test in `pkg/extproc` that drives the policy through the extproc request path in apply mode, using the package's own session helpers and a scripted decision model. Each session runs four instructions of N requests, then the user says "That's wrong: the parser drops the last line." I ran it for N = 1, 3, 17 and 40:
+
+```
+go test ./pkg/extproc -run '^TestZZRepro$'
+```
+
+It passes, and the assertion that passes is the problem: all four sessions get identical terms for every option. With a 60k prompt all four move up a model. The test also recomputes each option's utility with the token term scaled by the session's recorded count instead of 3, and with that count the 17 and 40 request sessions would keep the current model. With a 100k prompt all four keep, and at 1 request per instruction the move up would have won.
+
+That recompute is a hand calculation inside the test, not an implementation of the estimator.
+
+**Public agent traces.** To check whether 3 is a reasonable prior, I counted requests per instruction in [TraceLab](https://github.com/uw-syfi/TraceLab) v0.0.2, public Claude Code and Codex traces. I skipped each session's first instruction, since the policy only runs from the second one on, which left 63,648 instructions.
+
+| Slice | Mean requests per instruction |
+|---|---|
+| All (median 2, P90 17) | 8.0 |
+| Claude Code | 5.0 |
+| Codex | 14.1 |
+| Without the largest user | 7.8 |
+| Strict instruction boundary (median 2, P90 18) | 9.2 |
+
+The other two constants hold up: 1,714 new tokens per request against the code's 1,500, and 621 output tokens against 600. The weak one is the request count. Its median sits near 3, but the distribution has a long tail, and the cost of a decision depends on the mean.
+
+## Proposal and alternatives rejected
+
+I filed #9894 as a narrow issue linked to #8533 rather than starting work directly under the parent, and left a comment on #8533 pointing to it. The scope is three steps:
+
+1. A script that compares the current prior with session-based estimates on public traces.
+2. An estimate that starts at the prior and moves toward the session's own average as records build up, so a new session behaves exactly as today.
+3. Both values in the `session_policy.utility` trace, with no route change at first.
+
+The completion signal is that replay shows both estimates per instruction and the script reports the error of each on held-out sessions. Non-goals: the quality priors, the continuity and feedback answers, and the extra tokens of higher effort.
+
+What I ruled out:
+
+- **Make the constants configurable.** About five lines, but one number cannot fit a 2-request session and an 80-request one.
+- **Fleet estimates by harness from replay data.** A better cold start, but it needs state shared across sessions, the kind of feature an earlier issue (#2243) closed as off the roadmap. It could still work later as a priors file produced offline.
+- **Ask the decision model how much work an instruction is.** It can see the instruction text, which history cannot, but it adds a model question per instruction. Worth comparing offline in step 1, not as the first change.
+
+I did not write any code past the reproduction. The issue is labeled `needs-acceptance` and `wg/mom-routing`, and I'm waiting for a maintainer to accept it before opening a PR.
+
+## What is not verified yet
+
+- **Benefit on moves the policy actually allows.** My earlier simulation scored every instruction boundary, but the real policy only allows a move down on a new task or an explicit ask for speed. I'm rerunning it restricted to allowed moves, and I left its savings numbers out of the issue until then.
+- **A cost-ratio figure.** Two versions of the trace analysis priced cache misses differently and gave different answers for how much of the real cost the constant predicts, so I quoted neither.
+- **Any live stack.** The reproduction uses a scripted decision model with no Envoy and no live model. Quality was not measured, only token cost.
+- **Workload skew.** One user supplies about 22% of instruction boundaries. The mean barely moves without them (7.8), but that is one dataset.
+
+## Core concepts this exercised
+
+- **The median can hide the cost.** The constant 3 is close to the median, which makes it look right in a quick check. Cost scales with the mean, and in a heavy-tailed workload the mean is several times larger.
+- **Use what the system already records.** The fix needs no new storage and no new model call. The data was sitting in the session memory one function away.
+- **Reproduce through the real path.** Driving the policy through extproc in apply mode, not just calling `Decide`, showed the identical terms end to end and kept the claim grounded in what the router does today.
+- **Shadow before you switch.** The proposal logs both estimates side by side before it changes any route, so the maintainers can judge it on replay data first.
+- **Quote only the numbers that hold up.** I dropped a headline cost figure when two careful versions of the analysis disagreed, and kept the issue to the counts and the reproduction I could defend.
