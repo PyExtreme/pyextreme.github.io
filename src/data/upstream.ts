@@ -2,19 +2,26 @@ import type { CollectionEntry } from 'astro:content';
 
 type Contribution = CollectionEntry<'contributions'>;
 
-/** Work upstream has taken in: merged, approved, or adopted by the maintainers in another form. */
 export function isMerged({ data }: Contribution): boolean {
-	return data.prMerged || data.status === 'Merged' || data.status === 'Approved' || data.status === 'Upstream Recognised';
+	return data.prMerged || data.status === 'Merged';
 }
 
+// Lower bounds for work outside the MDX log. The PyTorch links below are a
+// selection from the same contributions, so they should only be counted once.
+const additional = { pytorch: 7, inferenceReportsMergedByMaintainers: 2 };
+
 export function upstreamStats(contributions: Contribution[]) {
+	const accepted = contributions.filter(c =>
+		isMerged(c) || c.data.status === 'Approved' || c.data.status === 'Upstream Recognised'
+	).length;
 	return {
-		total: contributions.length,
-		merged: contributions.filter(isMerged).length,
-		open: contributions.filter((c) => !isMerged(c) && c.data.status === 'PR Open').length,
-		repositories: new Set(contributions.map((c) => c.data.repository)).size,
+		total: `${Math.floor(contributions.length / 10) * 10}+`,
+		merged: `${accepted + additional.pytorch + additional.inferenceReportsMergedByMaintainers}+`,
+		open: contributions.filter(c => !isMerged(c) && c.data.status === 'PR Open').length,
 	};
 }
+
+export const upstreamProjects = 'vLLM, llm-d, LiteLLM, PyTorch, SGLang and NVIDIA Dynamo';
 
 /** Homepage highlights. `id` is a file name in src/content/contributions. */
 export const highlights = [
@@ -26,7 +33,7 @@ export const highlights = [
 	{ id: 'litellm-50898', project: 'LiteLLM', problem: 'A retried budget reset wiped spend that users had carried over.', change: 'Stamp each row so a retry skips finished users' },
 ];
 
-/** Contributions from 2019-20, before the write-ups on this site. Not part of the counts above. */
+/** Selected PyTorch contributions from 2019–20, before the write-ups on this site. */
 export const earlier = [
 	{
 		project: 'PyTorch',

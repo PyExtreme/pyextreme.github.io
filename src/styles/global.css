@@ -1,17 +1,18 @@
 :root,
 .theme-light {
-	--ink: #17211f;
+	--green: #007857;
+	--ink: #111e1a;
 	--ink-soft: #3f4946;
 	--muted: #5c6561;
 	--line: #d9dfdc;
 	--line-strong: #b4bdb8;
-	--paper: #f7f8f5;
-	--paper-2: #edf0ea;
+	--paper: #fbfcfa;
+	--paper-2: #eaf4ee;
 	--accent: #d6ef62;
-	--accent-deep: #8fae1c;
+	--accent-deep: #118161;
 	--on-accent: #17211f;
 	--panel: #17211f;
-	--panel-ink: #f7f8f5;
+	--panel-ink: #fbfcfa;
 }
 :root {
 	color-scheme: light;
@@ -22,6 +23,9 @@
 @media (prefers-color-scheme: dark) {
 	:root:not([data-theme='light']) {
 		color-scheme: dark;
+		--green: #66e3b5;
+		--moon: none;
+		--sun: block;
 		--ink: #e9eeeb;
 		--ink-soft: #c2cbc6;
 		--muted: #98a39e;
@@ -29,13 +33,16 @@
 		--line-strong: #46534f;
 		--paper: #111816;
 		--paper-2: #1a2320;
-		--accent-deep: #b9d44a;
+		--accent-deep: #66e3b5;
 		--panel: #1a2320;
 		--panel-ink: #e9eeeb;
 	}
 }
 :root[data-theme='dark'] {
 	color-scheme: dark;
+	--green: #66e3b5;
+	--moon: none;
+	--sun: block;
 	--ink: #e9eeeb;
 	--ink-soft: #c2cbc6;
 	--muted: #98a39e;
@@ -43,7 +50,7 @@
 	--line-strong: #46534f;
 	--paper: #111816;
 	--paper-2: #1a2320;
-	--accent-deep: #b9d44a;
+	--accent-deep: #66e3b5;
 	--panel: #1a2320;
 	--panel-ink: #e9eeeb;
 }
@@ -84,7 +91,7 @@ h1, h2, h3, h4, p, ul, ol, dl, figure { margin-top: 0; }
 }
 .skip-link:focus { top: 16px; }
 
-.site-frame { width: min(calc(100% - 48px), var(--max-width)); margin: 0 auto; }
+.site-frame { width: min(calc(100% - 9vw), var(--max-width)); margin: 0 auto; }
 main { min-height: 60vh; }
 
 .eyebrow {
@@ -106,7 +113,7 @@ main { min-height: 60vh; }
 }
 .display-2 {
 	margin: 0;
-	font-size: clamp(28px, 4vw, 44px);
+	font-size: clamp(27px, 3.2vw, 36px);
 	font-weight: 700;
 	line-height: 1.08;
 	letter-spacing: -0.03em;
@@ -121,20 +128,24 @@ main { min-height: 60vh; }
 	text-wrap: pretty;
 }
 
-.section-block { padding: 72px 0 88px; border-top: 1px solid var(--line); }
+.section-block { padding: 56px 0 64px; border-top: 1px solid var(--line); }
 .section-heading {
 	display: flex;
 	flex-wrap: wrap;
 	align-items: flex-end;
 	justify-content: space-between;
 	gap: 16px 32px;
-	margin-bottom: 40px;
+	margin-bottom: 28px;
 }
 .section-heading .eyebrow { margin-bottom: 10px; }
-.section-link { font: 500 12px var(--font-mono); white-space: nowrap; }
+.section-link { display: inline-flex; align-items: center; gap: 8px; color: var(--green); font-weight: 700; font-size: 14px; text-decoration: none; }
+.section-link:hover { text-decoration: underline; }
 
 .listing-page { padding: 56px 0 120px; }
-.project-list { border-top: 1px solid var(--line); }
+.project-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
+@media (max-width: 900px) {
+	.project-list { grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); }
+}
 
 .chip-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .chip {
@@ -153,23 +164,23 @@ main { min-height: 60vh; }
 	display: inline-flex;
 	align-items: center;
 	gap: 8px;
-	padding: 12px 18px;
-	border: 1px solid var(--ink);
-	border-radius: 999px;
+	padding: 14px 20px;
+	border: 1px solid var(--line-strong);
+	border-radius: 9px;
 	color: var(--ink);
-	font: 600 14px/1 var(--font-sans);
+	font: 700 14px/1 var(--font-sans);
 	text-decoration: none;
 	transition: background-color 0.15s, color 0.15s, border-color 0.15s;
 }
 .btn:hover { background: var(--ink); color: var(--paper); }
-.btn-primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.btn-primary { background: var(--green); border-color: var(--green); color: var(--paper); }
 .btn-primary:hover { background: var(--ink); border-color: var(--ink); }
 .btn-row { display: flex; flex-wrap: wrap; gap: 12px; }
 
 .backlink { margin: 72px 0 0; font: 500 13px var(--font-mono); }
 
 @media (max-width: 640px) {
-	.site-frame { width: min(calc(100% - 32px), var(--max-width)); }
+	.site-frame { width: min(calc(100% - 36px), var(--max-width)); }
 	.section-block { padding: 56px 0 64px; }
 	.listing-page { padding: 40px 0 88px; }
 	.display-1 { margin-bottom: 20px; }

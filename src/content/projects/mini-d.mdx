@@ -17,8 +17,8 @@ stack:
 outcome: "With more prompts than one pod can cache, prefix-aware routing cut median time to first token from 445 ms to 46 ms and raised cache hits from 45% to 94%. With only a few prompts it did not help, and p99 got worse."
 metric:
   value: "445 → 46 ms"
-  label: "median time to first token against a plain Service, simulated pods"
-cardSummary: "A small LLM serving platform on Kubernetes. Its endpoint picker scores pods on queue length, KV-cache use and how much of the prompt they have already seen."
+  label: "median time to first token on simulated servers"
+cardSummary: "I built a Kubernetes router that sends LLM requests to servers that already have the prompt cached."
 links:
   - label: "GitHub"
     href: "https://github.com/PyExtreme/mini-d"

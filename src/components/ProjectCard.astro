@@ -1,51 +1,58 @@
 ---
 import type { CollectionEntry } from 'astro:content';
+import Icon from './Icon.astro';
 
 interface Props {
 	project: CollectionEntry<'projects'>;
-	/** Technology chips to show. */
 	chips?: number;
 }
-const { project, chips = 4 } = Astro.props;
+const { project, chips = 0 } = Astro.props;
 const d = project.data;
+const icons = { Product: 'chart', Infrastructure: 'network', Research: 'pulse', 'Technical blog': 'file' } as const;
 ---
 
 <article class="project-card">
-	{d.metric && (
-		<p class="project-metric">
-			<span class="metric-value">{d.metric.value}</span>
-			<span class="metric-label">{d.metric.label}</span>
-		</p>
-	)}
-	<div class="project-body">
-		<h3 class="project-title"><a href={`/projects/${project.id}/`}>{d.title}</a></h3>
-		<p class="project-description">{d.cardSummary ?? d.description}</p>
+	<div class="category">
+		<span><Icon name={icons[d.kind]} size={23} /></span>
+		{d.kind}
+		<Icon name="diagonal" size={19} />
+	</div>
+	<h3><a href={`/projects/${project.id}/`}>{d.title}</a></h3>
+	<p class="description">{d.cardSummary ?? d.description}</p>
+	{chips > 0 && (
 		<ul class="chip-list">
 			{d.stack.slice(0, chips).map((item) => <li class="chip">{item}</li>)}
 		</ul>
-	</div>
+	)}
+	{d.metric && (
+		<p class="metric">
+			<strong>{d.metric.value}</strong>
+			{d.metric.label}
+		</p>
+	)}
 </article>
 
 <style>
 	.project-card {
 		position: relative;
-		display: grid;
-		grid-template-columns: 260px minmax(0, 1fr);
-		gap: 16px 48px;
-		padding: 32px 0;
-		border-bottom: 1px solid var(--line);
+		display: flex;
+		flex-direction: column;
+		padding: clamp(20px, 2vw, 28px);
+		border: 1px solid var(--line);
+		border-radius: 16px;
+		background: color-mix(in srgb, var(--paper), white 3%);
+		transition: border-color .2s;
 	}
-	.project-metric { display: grid; align-content: start; gap: 8px; margin: 0; }
-	.metric-value { font-size: clamp(32px, 3.6vw, 44px); font-weight: 700; line-height: 1; letter-spacing: -0.04em; white-space: nowrap; }
-	.metric-label { max-width: 210px; color: var(--muted); font-size: 14px; line-height: 1.45; }
-	.project-title { margin: 0 0 8px; font-size: 24px; font-weight: 700; line-height: 1.2; letter-spacing: -0.03em; }
-	.project-title a { text-decoration: none; }
-	.project-title a::after { content: ''; position: absolute; inset: 0; }
-	.project-card:hover .project-title a { text-decoration: underline; text-decoration-color: var(--accent-deep); text-decoration-thickness: 2px; text-underline-offset: 5px; }
-	.project-description { max-width: 66ch; margin: 0 0 14px; color: var(--ink-soft); font-size: 16px; line-height: 1.6; text-wrap: pretty; }
-	@media (max-width: 760px) {
-		.project-card { grid-template-columns: 1fr; padding: 26px 0; }
-		.metric-label { max-width: none; }
-		.project-title { font-size: 21px; }
-	}
+	.project-card:is(:hover, :focus-within) { border-color: var(--green); }
+	.category { display: flex; align-items: center; gap: 12px; color: var(--muted); font: 500 11px var(--font-mono); text-transform: uppercase; letter-spacing: .08em; }
+	.category span { display: grid; place-items: center; width: 42px; height: 42px; border-radius: 11px; background: var(--paper-2); color: var(--green); }
+	.category > :global(svg) { margin-left: auto; }
+	h3 { margin: 20px 0 10px; font-size: 23px; line-height: 1.2; letter-spacing: -.035em; }
+	a { text-decoration: none; }
+	a::after { content: ''; position: absolute; inset: 0; }
+	.project-card:hover a { color: var(--green); }
+	.description { margin: 0 0 20px; font-size: 15px; line-height: 1.6; text-wrap: pretty; color: var(--ink-soft); }
+	.chip-list { margin-bottom: 24px; }
+	.metric { margin: auto 0 0; padding-top: 16px; border-top: 1px solid var(--line); font-size: 14px; color: var(--muted); line-height: 1.5; }
+	.metric strong { display: block; font-size: 24px; color: var(--green); letter-spacing: -.03em; }
 </style>

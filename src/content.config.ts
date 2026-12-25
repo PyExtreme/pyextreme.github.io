@@ -73,6 +73,7 @@ const blog = defineCollection({
 		prerequisites: z.string().optional(),
 		/** Shown on the homepage. */
 		featured: z.boolean().default(false),
+		listLast: z.boolean().default(false),
 		draft: z.boolean().default(false),
 	}),
 });

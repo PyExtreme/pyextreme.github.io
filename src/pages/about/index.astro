@@ -4,9 +4,9 @@ import BaseLayout from '../../layouts/BaseLayout.astro';
 import ContactPanel from '../../components/ContactPanel.astro';
 import { site } from '../../data/site';
 import { experience, founder } from '../../data/experience';
-import { upstreamStats } from '../../data/upstream';
+import { upstreamProjects, upstreamStats } from '../../data/upstream';
 
-const { total, merged, repositories } = upstreamStats(await getCollection('contributions', ({ data }) => !data.draft));
+const { total, merged } = upstreamStats(await getCollection('contributions', ({ data }) => !data.draft));
 
 const leadership = [
 	{
@@ -21,8 +21,8 @@ const leadership = [
 	},
 	{
 		where: 'Open source',
-		title: 'Getting changes accepted without a title',
-		text: `${merged} of my ${total} contributions across ${repositories} repositories are merged upstream. I worked through each one with maintainers at other companies: the root cause, the design and the test.`,
+		title: 'Working with maintainers',
+		text: `I contribute to ${upstreamProjects}. I reproduce failures and share test cases so maintainers can verify the fixes, whether they merge my patch or implement their own.`,
 	},
 	{
 		where: 'Every project',
@@ -44,7 +44,7 @@ const glance = [
 	{ label: 'Now', value: `${site.role}, PhysicsWallah` },
 	{ label: 'Before', value: 'Innovaccer, Paytm, Meesho, Amazon' },
 	{ label: 'Based in', value: site.location },
-	{ label: 'Upstream', value: `${merged} of ${total} PRs merged`, href: '/open-source/' },
+	{ label: 'Upstream', value: `${total} contributions · ${merged} merged, approved or recognized`, href: '/open-source/' },
 	{ label: 'Open to', value: 'Senior, staff and lead AI systems roles' },
 ];
 
@@ -81,7 +81,7 @@ const roles = [...experience, founder];
 			<div class="section-heading"><h2 id="experience-title" class="display-2">Experience</h2></div>
 			<ol class="timeline">
 				{roles.map((job) => (
-					<li class:list={['job', { 'job-current': job.current }]}>
+					<li id={job.company.toLowerCase().replaceAll(' ', '-')} class:list={['job', { 'job-current': job.current }]}>
 						<p class="job-period">{job.period}</p>
 						<div class="job-body">
 							<h3 class="job-title">{job.company}<span class="job-role">{job.role}</span></h3>
@@ -156,7 +156,7 @@ const roles = [...experience, founder];
 
 <style>
 	.about { padding-bottom: 120px; }
-	.about section[id] { scroll-margin-top: 24px; }
+	.about section[id], .job { scroll-margin-top: 24px; }
 
 	.about-hero {
 		display: grid;

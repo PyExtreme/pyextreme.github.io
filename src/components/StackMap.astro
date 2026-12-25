@@ -4,9 +4,11 @@ import { isMerged } from '../data/upstream';
 
 type Item = { text: string; contribution?: string; href?: string; tag?: string };
 
-const layers: { name: string; role: string; items: Item[] }[] = [
+const layers: { name: string; role: string; company: string; project: string; items: Item[] }[] = [
 	{
 		name: 'Agent',
+		company: 'PhysicsWallah',
+		project: 'Handwritten exam grading',
 		role: 'Plans, retrieves evidence and checks the answer',
 		items: [
 			{ text: 'Four agent designs compared on 150 held-out incidents', href: '/projects/ai-incident-commander/', tag: 'Case study' },
@@ -15,6 +17,8 @@ const layers: { name: string; role: string; items: Item[] }[] = [
 	},
 	{
 		name: 'Gateway',
+		company: 'Innovaccer',
+		project: 'SQL access controls',
 		role: 'Translates APIs, applies guardrails and tracks spend',
 		items: [
 			{ text: 'Claude Code and Codex served from one gateway', contribution: 'semantic-router-6124' },
@@ -23,6 +27,8 @@ const layers: { name: string; role: string; items: Item[] }[] = [
 	},
 	{
 		name: 'Router',
+		company: 'PhysicsWallah',
+		project: 'Model selection for grading',
 		role: 'Chooses the pool and the pod',
 		items: [
 			{ text: 'Failover between pools in NVIDIA Dynamo', contribution: 'dynamo-18073' },
@@ -31,6 +37,8 @@ const layers: { name: string; role: string; items: Item[] }[] = [
 	},
 	{
 		name: 'Engine',
+		company: 'Paytm',
+		project: 'Real-time fraud detection',
 		role: 'Batches, caches and runs the model',
 		items: [
 			{ text: 'RMSNorm that gives the same bits at any batch size', contribution: 'sglang-56201' },
@@ -39,6 +47,8 @@ const layers: { name: string; role: string; items: Item[] }[] = [
 	},
 	{
 		name: 'KV transfer',
+		company: 'PhysicsWallah',
+		project: 'LLM response caching',
 		role: 'Moves cached state between workers',
 		items: [
 			{ text: 'Integer overflow that bypassed memory bounds in NVIDIA NIXL', contribution: 'nixl-2520' },
@@ -53,7 +63,7 @@ const resolve = (item: Item) => {
 	const entry = contributions.get(item.contribution);
 	if (!entry) throw new Error(`StackMap: no contribution "${item.contribution}"`);
 	const merged = isMerged(entry);
-	return { ...item, href: `/open-source/${entry.id}/`, merged, tag: merged ? 'Merged' : 'In review' };
+	return { ...item, href: `/open-source/${entry.id}/`, merged, tag: merged ? 'Merged' : entry.data.status };
 };
 ---
 
@@ -70,12 +80,20 @@ const resolve = (item: Item) => {
 					</li>
 				))}
 			</ul>
+			<div class="related">
+				<span class="tag">Related work</span>
+				<a href={`/about/#${layer.company.toLowerCase()}`}>
+					{layer.project}
+					<span>{layer.company}</span>
+				</a>
+			</div>
 		</li>
 	))}
 </ol>
 
 <style>
 	.stack-map {
+		--highlight: #79eac1;
 		display: grid;
 		grid-template-columns: repeat(5, minmax(0, 1fr));
 		margin: 0;
@@ -87,7 +105,7 @@ const resolve = (item: Item) => {
 		color: var(--panel-ink);
 		list-style: none;
 	}
-	.layer { position: relative; padding: 28px 22px 26px; }
+	.layer { display: flex; flex-direction: column; position: relative; padding: 28px 22px 26px; }
 	.layer + .layer { border-left: 1px solid color-mix(in srgb, var(--panel-ink) 16%, transparent); }
 	/* The arrow marks the direction a request travels. */
 	.layer + .layer::before {
@@ -97,8 +115,8 @@ const resolve = (item: Item) => {
 		left: -5px;
 		width: 9px;
 		height: 9px;
-		border-top: 2px solid var(--accent);
-		border-right: 2px solid var(--accent);
+		border-top: 2px solid var(--highlight);
+		border-right: 2px solid var(--highlight);
 		background: var(--panel);
 		transform: rotate(45deg);
 	}
@@ -107,15 +125,22 @@ const resolve = (item: Item) => {
 	ul { display: grid; gap: 18px; margin: 0; padding: 0; list-style: none; }
 	ul li { display: grid; gap: 5px; }
 	a { font-size: 14.5px; font-weight: 600; line-height: 1.4; text-decoration-color: color-mix(in srgb, var(--panel-ink) 35%, transparent); }
-	a:hover { text-decoration-color: var(--accent); }
-	:focus-visible { outline-color: var(--accent); }
+	a:hover { text-decoration-color: var(--highlight); }
+	:focus-visible { outline-color: var(--highlight); }
 	.tag { color: color-mix(in srgb, var(--panel-ink) 62%, transparent); font: 500 12px/1.4 var(--font-mono); }
-	.tag.merged { color: var(--accent); }
+	.tag.merged { color: var(--highlight); }
+	.layer ul { padding-bottom: 22px; }
+	.related { display: grid; gap: 6px; margin-top: auto; border-top: 1px solid #ffffff30; padding-top: 16px; }
+	.related a { display: flex; flex-direction: column; justify-content: space-between; gap: 6px; min-height: 64px; text-decoration: none; }
+	.related a:hover { text-decoration: underline; }
+	.related a span { font-size: 13px; color: var(--highlight); }
 	@media (max-width: 960px) {
 		.stack-map { grid-template-columns: 1fr; }
 		.layer { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 0 32px; padding: 22px; }
 		.layer h3, .layer-role { grid-column: 1; }
-		.layer ul { grid-column: 2; grid-row: 1 / span 2; }
+		.layer ul { grid-column: 2; grid-row: 1 / span 3; padding: 0; }
+		.related { grid-column: 1; margin-top: 14px; padding-top: 12px; }
+		.related a { min-height: 0; }
 		.layer-role { min-height: 0; margin: 0; }
 		.layer + .layer { border-top: 1px solid color-mix(in srgb, var(--panel-ink) 16%, transparent); border-left: 0; }
 		.layer + .layer::before { top: -5px; left: 28px; transform: rotate(135deg); }

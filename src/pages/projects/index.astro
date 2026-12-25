@@ -1,6 +1,7 @@
 ---
 import { getCollection } from 'astro:content';
 import BaseLayout from '../../layouts/BaseLayout.astro';
+import StackMap from '../../components/StackMap.astro';
 import PageHeader from '../../components/PageHeader.astro';
 import ProjectCard from '../../components/ProjectCard.astro';
 
@@ -15,5 +16,15 @@ const projects = (await getCollection('projects', ({ data }) => !data.draft && d
 		<div class="project-list">
 			{projects.map((project) => <ProjectCard project={project} chips={6} />)}
 		</div>
+		<section aria-labelledby="stack-title">
+			<h2 id="stack-title" class="display-2">Inside an LLM request</h2>
+			<p class="lede">Follow a request from the agent to the model server, with examples of my work at each step.</p>
+			<StackMap />
+		</section>
 	</main>
 </BaseLayout>
+
+<style>
+	section { padding-top: 64px; }
+	.lede { margin-top: 16px; }
+</style>

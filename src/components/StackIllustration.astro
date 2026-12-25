@@ -1,0 +1,108 @@
+---
+// The three plates share the same isometric projection and edge profile.
+const layers = ['Agents', 'Retrieval', 'Inference'];
+const nodes = [[-112,0],[-57,-29],[-55,29],[0,0],[0,-57],[0,57],[56,-29],[56,29],[112,0]];
+const links = [[0,1],[0,2],[0,3],[1,3],[1,4],[1,6],[2,3],[2,5],[2,7],[3,4],[3,5],[3,6],[3,7],[4,6],[5,7],[6,8],[7,8],[3,8]];
+const tiles = Array.from({length: 7}, (_,i) => i - 3);
+---
+<svg class="stack" viewBox="0 0 540 440" aria-hidden="true" fill="none">
+	<defs>
+		<linearGradient id="glass" x2=".25" y2="1">
+			<stop stop-color="#f1fff9"/><stop offset=".66" stop-color="#a6f1d6"/><stop offset="1" stop-color="#61d7b1"/>
+		</linearGradient>
+		<linearGradient id="edge">
+			<stop stop-color="#57d3ab"/><stop offset=".45" stop-color="#bcf8df"/><stop offset=".5" stop-color="#4ccda2"/>
+			<stop offset=".51" stop-color="#0f9a79"/><stop offset="1" stop-color="#56deb2"/>
+		</linearGradient>
+		<linearGradient id="jade" x2=".5" y2="1">
+			<stop stop-color="#007651"/><stop offset=".55" stop-color="#10b787"/><stop offset="1" stop-color="#65eabb"/>
+		</linearGradient>
+		<linearGradient id="silicon" x2=".55" y2="1">
+			<stop stop-color="#082c25"/><stop offset=".55" stop-color="#104a40"/><stop offset="1" stop-color="#1a7663"/>
+		</linearGradient>
+		<radialGradient id="sphere" cx=".32" cy=".2" r=".82">
+			<stop stop-color="#b6ffe7"/><stop offset=".32" stop-color="#27cf98"/><stop offset=".68" stop-color="#008563"/><stop offset="1" stop-color="#044134"/>
+		</radialGradient>
+		<filter id="soft" x="-50%" y="-50%" width="200%" height="200%">
+			<feGaussianBlur stdDeviation="12"/>
+		</filter>
+		<pattern id="mesh" width="32" height="16" patternUnits="userSpaceOnUse">
+			<path d="M0 8 16 0 32 8 16 16Z" stroke="#167e66" stroke-width=".65" opacity=".4"/>
+		</pattern>
+		<path id="plate" d="M-165-6 -12-83Q0-89 12-83L165-6Q177 0 165 6L12 83Q0 89-12 83L-165 6Q-177 0-165-6Z"/>
+		<path id="rim" d="M-171 0v12q0 3 6 6l153 77q12 6 24 0l153-77q6-3 6-6V0l-171 84Z"/>
+		<g id="circuit">
+			{Array.from({length: 10}, (_,i) => (
+				<g transform={`translate(${i*9} ${i*4.5})`}>
+					<path d="M-155 5l41-20 13 6 31-15" stroke="#6eebc3" stroke-width=".9"/>
+					<circle cx="-114" cy="-15" r="2" fill="#b6f9cc"/>
+					<path d="M-158 14v7" stroke="#57eeb9" stroke-width="3"/>
+				</g>
+			))}
+		</g>
+		<g id="tile" stroke-linejoin="round">
+			<path d="M-18 0v6L0 15l18-9V0" fill="#005944" stroke="#075946"/>
+			<path d="M-18 0v6L0 15V9" fill="#0a986e"/>
+			<path d="M0-9 18 0 0 9-18 0Z" fill="currentColor" stroke="#b7fada" stroke-width=".75"/>
+		</g>
+	</defs>
+	<g transform="translate(211 316)">
+		<use href="#plate" y="29" fill="#004332" opacity=".24" filter="url(#soft)"/>
+		<use href="#rim" fill="#092a25" stroke="#08261c"/>
+		<use href="#plate" fill="url(#silicon)" stroke="#022f24"/>
+		<use href="#plate" fill="url(#mesh)" />
+		<use href="#circuit"/><use href="#circuit" transform="scale(-1 1)"/>
+		<g transform="translate(0 -5) scale(.5)">
+			<use href="#rim" fill="#031d18"/>
+			<use href="#plate" fill="url(#silicon)" stroke="#7ff9c3" stroke-width="2"/>
+			<use href="#plate" transform="scale(.87)" stroke="#57eeb9"/>
+		</g>
+	</g>
+	{[212,108].map(y => (
+		<g transform={`translate(211 ${y})`}>
+			<use href="#plate" transform="translate(0 90) scale(.83)" fill="#002c20" opacity=".44" filter="url(#soft)"/>
+			{[-151,-97,0,97,151].map(x => (
+				<path d={`M${x} ${92-Math.abs(x)/2}v75`} stroke="#00966c" stroke-width="1.2" stroke-dasharray="4 5" opacity=".7"/>
+			))}
+			<use href="#rim" fill={y === 108 ? 'url(#edge)' : '#007259'} stroke="#006f55"/>
+			<use href="#plate" fill={y === 108 ? 'url(#glass)' : 'url(#jade)'} stroke="#078c68" stroke-width="1.3"/>
+			<use href="#plate" transform="scale(.96)" stroke="#e5fff3" opacity=".9"/>
+			{y === 212 ? (
+				<g transform="translate(0 -6)">
+					{tiles.map(i => tiles.map(j => (
+						<use href="#tile" x={(i-j)*20} y={(i+j)*10}
+							color={['#a3f7d1','#52d9ac','#18b785','#05916a'][Math.abs(i*2+j*3)%4]}/>
+					)))}
+				</g>
+			) : (
+				<>
+					<use href="#plate" fill="url(#mesh)" />
+					<g transform="translate(0 -5)" stroke="#00674c" stroke-width="1.6">
+						{links.map(([a,b]) => <line x1={nodes[a][0]} y1={nodes[a][1]} x2={nodes[b][0]} y2={nodes[b][1]}/>)}
+					</g>
+					{nodes.map(([x,cy],i) => (
+						<g transform={`translate(${x} ${cy})`}>
+							<ellipse rx="13" ry="5" cy="6" fill="#007550" opacity=".26" />
+							<circle r={i === 3 ? 15 : 10} cy="-5" fill="url(#sphere)" stroke="#007352"/>
+						</g>
+					))}
+				</>
+			)}
+		</g>
+	))}
+	{layers.map((label,i) => (
+		<g transform={`translate(364 ${106+i*104})`}>
+			<path d="M0 0h28l28-28h16" stroke="var(--muted)"/>
+			<circle r="4" fill="var(--green)" stroke="var(--paper)" stroke-width="1.5"/>
+			<text x="80" y="-23" fill="var(--ink-soft)">{label}</text>
+		</g>
+	))}
+	<path d="M32 42h12m-6-6v12M32 392h12m-6-6v12M482 392h12m-6-6v12" stroke="var(--muted)" opacity=".7"/>
+</svg>
+
+<style>
+	.stack { width: 100%; font: 400 15px var(--font-mono); }
+	@media (max-width: 960px) {
+		text { font-size: 17px; }
+	}
+</style>

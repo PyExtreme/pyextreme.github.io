@@ -3,12 +3,12 @@ import { getCollection } from 'astro:content';
 import BaseLayout from '../layouts/BaseLayout.astro';
 import ProjectCard from '../components/ProjectCard.astro';
 import PostCard from '../components/PostCard.astro';
-import StackMap from '../components/StackMap.astro';
-import StatStrip from '../components/StatStrip.astro';
+import StackIllustration from '../components/StackIllustration.astro';
+import Icon from '../components/Icon.astro';
 import ContactPanel from '../components/ContactPanel.astro';
 import { site } from '../data/site';
 import { experience } from '../data/experience';
-import { highlights, upstreamStats } from '../data/upstream';
+import { highlights, upstreamProjects, upstreamStats } from '../data/upstream';
 
 const projects = (await getCollection('projects', ({ data }) => !data.draft && data.listed)).sort((a, b) => a.data.order - b.data.order);
 const contributions = await getCollection('contributions', ({ data }) => !data.draft);
@@ -16,67 +16,56 @@ const posts = (await getCollection('blog', ({ data }) => !data.draft && data.fea
 const upstream = upstreamStats(contributions);
 
 const stats = [
-	{ value: '500K', label: 'Answer-sheet pages graded a month' },
-	{ value: '300+', label: 'Analysts using my text-to-SQL copilot' },
-	{ value: '45%', label: 'Fewer card-fraud chargebacks' },
-	{ value: upstream.merged, label: `Merged upstream, of ${upstream.total} contributions` },
-];
+	{ icon: 'briefcase', value: `${site.yearsExperience}+`, label: 'Years in AI engineering' },
+	{ icon: 'file', value: '500K', label: 'Pages graded monthly' },
+	{ icon: 'trend', value: '33%', label: 'Lower LLM costs' },
+	{ icon: 'branch', value: upstream.total, label: 'Open-source contributions' },
+] as const;
 ---
 
 <BaseLayout>
 	<main id="main" class="home">
 		<section class="hero" aria-labelledby="intro-title">
-			<p class="hero-id"><strong>{site.name}</strong> {site.role}, {site.location}</p>
-			<h1 id="intro-title" class="hero-title">I build production AI systems and fix the inference stack under them.</h1>
-			<p class="hero-description">
-				{site.yearsExperience}+ years at Amazon, Meesho, Paytm, Innovaccer and PhysicsWallah, where I now lead a team building agentic
-				grading. I also contribute to the software that serves LLMs: NVIDIA Dynamo, llm-d, vLLM, SGLang and LiteLLM.
-			</p>
-			<div class="btn-row">
-				<a class="btn btn-primary" href={`mailto:${site.email}`}>Email me</a>
-				<a class="btn" href={site.linkedin} target="_blank" rel="me noopener noreferrer">LinkedIn<span aria-hidden="true"> ↗</span></a>
-				<a class="btn" href={site.github} target="_blank" rel="me noopener noreferrer">GitHub<span aria-hidden="true"> ↗</span></a>
-			</div>
-			<p class="hero-open">{site.openTo}</p>
-		</section>
-
-		<StatStrip items={stats} />
-
-		<section class="section-block first" aria-labelledby="stack-title">
-			<div class="section-heading">
-				<div>
-					<h2 id="stack-title" class="display-2">Where I work in the stack</h2>
-					<p class="section-intro">An LLM request passes through all five layers. I have built or fixed something in each one.</p>
+			<div>
+				<p class="details">
+					<span class="availability" title={site.openTo}>Open to new roles</span>
+					<span class="location"><Icon name="pin" size={15} />{site.location}</span>
+				</p>
+				<h1 id="intro-title">{site.name}<span>.</span></h1>
+				<p class="role">{site.role}</p>
+				<p class="hero-description">
+					At <strong>PhysicsWallah</strong>, I lead the team building AI agents that grade handwritten exams. I also work on LLM inference through contributions to <strong>vLLM</strong>, <strong>SGLang</strong> and <strong>NVIDIA Dynamo</strong>.
+				</p>
+				<div class="hero-actions">
+					<a class="btn btn-primary" href="#work">View projects <Icon name="arrow" size={17} /></a>
+					<a class="btn" href="/about/#experience">Experience</a>
+					<a class="social" href={site.github} aria-label="GitHub" title="GitHub" target="_blank" rel="me noopener noreferrer"><Icon name="github" size={22} /></a>
+					<a class="social" href={site.linkedin} aria-label="LinkedIn" title="LinkedIn" target="_blank" rel="me noopener noreferrer"><Icon name="linkedin" size={22} /></a>
 				</div>
+				<p class="employers">
+					<span>Previously</span>
+					{experience.filter(job => !job.current).map(job => <strong>{job.company}</strong>)}
+				</p>
 			</div>
-			<StackMap />
+			<div class="illustration"><StackIllustration /></div>
 		</section>
 
-		<section class="section-block" aria-labelledby="experience-title">
-			<div class="section-heading">
-				<h2 id="experience-title" class="display-2">Experience</h2>
-				<a class="section-link" href="/about/#experience">Full experience →</a>
-			</div>
-			<ol class="roles">
-				{experience.map((job) => (
-					<li>
-						<p class="role-period">{job.period}</p>
-						<div>
-							<h3>{job.company} <span>{job.role}</span></h3>
-							<p>{job.brief}</p>
-						</div>
-					</li>
-				))}
-			</ol>
-		</section>
+		<dl class="stats">
+			{stats.map(stat => (
+				<div>
+					<dt>{stat.label}</dt>
+					<dd><Icon name={stat.icon} size={26} />{stat.value}</dd>
+				</div>
+			))}
+		</dl>
 
-		<section class="section-block" aria-labelledby="selected-work-title">
+		<section class="section-block" id="work" aria-labelledby="selected-work-title">
 			<div class="section-heading">
 				<h2 id="selected-work-title" class="display-2">Selected work</h2>
-				<a class="section-link" href="/projects/">All {projects.length} case studies →</a>
+				<a class="section-link" href="/projects/">All projects <Icon name="arrow" size={17} /></a>
 			</div>
 			<div class="project-list">
-				{projects.slice(0, 4).map((project) => <ProjectCard project={project} />)}
+				{projects.slice(0, 3).map(project => <ProjectCard project={project} />)}
 			</div>
 		</section>
 
@@ -85,10 +74,10 @@ const stats = [
 				<div>
 					<h2 id="open-source-title" class="display-2">Open source</h2>
 					<p class="section-intro">
-						{upstream.total} contributions across {upstream.repositories} repositories in the LLM serving stack. Each has a write-up with the root cause and the test that reproduces it.
+						Maintainers have merged, approved or recognized {upstream.merged} of my contributions to projects including {upstreamProjects}.
 					</p>
 				</div>
-				<a class="section-link" href="/open-source/">All contributions →</a>
+				<a class="section-link" href="/open-source/">All contributions <Icon name="arrow" size={17} /></a>
 			</div>
 			<table class="fixes">
 				<thead>
@@ -106,13 +95,31 @@ const stats = [
 			</table>
 		</section>
 
+		<section class="section-block" aria-labelledby="experience-title">
+			<div class="section-heading">
+				<h2 id="experience-title" class="display-2">Experience</h2>
+				<a class="section-link" href="/about/#experience">Full experience <Icon name="arrow" size={17} /></a>
+			</div>
+			<ol class="roles">
+				{experience.map(job => (
+					<li>
+						<p class="role-period">{job.period}</p>
+						<div>
+							<h3>{job.company} <span>{job.role}</span></h3>
+							<p>{job.brief}</p>
+						</div>
+					</li>
+				))}
+			</ol>
+		</section>
+
 		<section class="section-block" aria-labelledby="blog-title">
 			<div class="section-heading">
 				<div>
 					<h2 id="blog-title" class="display-2">Writing</h2>
-					<p class="section-intro">Experiments I ran myself, with the numbers and the mistakes.</p>
+					<p class="section-intro">Experiments in model training, inference and agent design.</p>
 				</div>
-				<a class="section-link" href="/blog/">All posts →</a>
+				<a class="section-link" href="/blog/">All posts <Icon name="arrow" size={17} /></a>
 			</div>
 			<div class="post-list">
 				{posts.map((post) => (
@@ -127,23 +134,88 @@ const stats = [
 
 <style>
 	.home { padding-bottom: 96px; }
-	.hero { padding: clamp(48px, 7vw, 88px) 0 clamp(40px, 6vw, 72px); }
-	.hero-id { margin: 0 0 20px; color: var(--muted); font-size: 17px; }
-	.hero-id strong { margin-right: 6px; color: var(--ink); }
-	.hero-title {
-		max-width: 21ch;
-		margin: 0 0 24px;
-		font-size: clamp(38px, 6.6vw, 80px);
-		font-weight: 700;
-		line-height: 1.02;
-		letter-spacing: -0.045em;
-		text-wrap: balance;
+	.hero {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		align-items: center;
+		gap: 32px;
+		padding: clamp(36px, 3.5vw, 48px) 0;
 	}
-	.hero-description { max-width: 62ch; margin: 0 0 32px; color: var(--ink-soft); font-size: clamp(17px, 1.6vw, 20px); line-height: 1.6; text-wrap: pretty; }
-	.hero-open { display: flex; align-items: center; gap: 10px; margin: 24px 0 0; color: var(--ink-soft); font-size: 15px; }
-	.hero-open::before { content: ''; flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--accent-deep); }
-	.first { border-top: 0; }
-	.section-intro { max-width: 60ch; margin: 12px 0 0; color: var(--ink-soft); font-size: 17px; line-height: 1.55; text-wrap: pretty; }
+	.details, .details span, .hero-actions, .employers { display: flex; align-items: center; }
+	.details { gap: 16px; margin: 0 0 20px; color: var(--muted); font-size: 13px; font-weight: 600; }
+	.availability { gap: 10px; color: var(--green); }
+	.availability::before { content: ''; width: 8px; height: 8px; margin-left: 4px; border-radius: 50%; background: #12ac75; box-shadow: 0 0 0 4px #13b27b20; }
+	.location { gap: 6px; padding-left: 16px; border-left: 1px solid var(--line-strong); }
+	h1 { margin: 0; font-size: clamp(60px, 7vw, 88px); font-weight: 800; line-height: 1.05; letter-spacing: -.058em; word-spacing: .02em; }
+	h1 span, .role { color: var(--green); }
+	.role { margin: 8px 0 20px; font-size: clamp(30px, 3.3vw, 42px); font-weight: 650; line-height: 1.15; letter-spacing: -.045em; }
+	.hero-description { max-width: 505px; margin: 0 0 28px; color: var(--ink-soft); font-size: clamp(16px, 1.5vw, 18px); line-height: 1.65; text-wrap: pretty; }
+	.hero-description strong { font-weight: 700; color: var(--ink); }
+	.hero-actions { gap: 12px; flex-wrap: wrap; }
+	.hero-actions .btn { min-height: 48px; gap: 12px; }
+	.social { display: grid; place-items: center; width: 36px; height: 42px; }
+	.social:hover { color: var(--green); }
+	.employers { flex-wrap: wrap; gap: 6px 14px; margin: 28px 0 0; font-size: 14px; color: var(--ink-soft); }
+	.employers span { color: var(--muted); }
+	.employers strong + strong::before { content: '·'; margin-right: 14px; color: var(--line-strong); }
+	.illustration { position: relative; display: grid; align-items: center; }
+	.illustration::before {
+		content: '';
+		position: absolute;
+		inset: -6% -2%;
+		background: radial-gradient(circle, var(--line-strong) .85px, transparent 1px) center / 16px 16px;
+		mask-image: radial-gradient(ellipse, #000 25%, transparent 74%);
+		z-index: -1;
+	}
+	.stats { display: grid; grid-template-columns: repeat(4, 1fr); padding: 26px 0; margin: 0; border-block: 1px solid var(--line); }
+	.stats div { display: flex; flex-direction: column-reverse; justify-content: flex-end; gap: 6px; padding-left: clamp(24px, 4vw, 58px); }
+	.stats div:not(:first-child) { border-left: 1px solid var(--line); }
+	.stats dd { display: flex; gap: 14px; align-items: center; margin: 0; font-size: clamp(28px, 3vw, 36px); line-height: 1.1; letter-spacing: -.045em; font-weight: 750; }
+	.stats dd :global(svg) { color: var(--green); }
+	.stats dt { color: var(--muted); font-size: 14px; font-weight: 500; }
+	#work { border-top: none; padding-top: 44px; }
+	.section-intro { max-width: 68ch; margin: 12px 0 0; color: var(--ink-soft); text-wrap: pretty; }
+
+	@media (max-width: 1020px) {
+		.hero { grid-template-columns: 1.1fr 1fr; gap: 8px; }
+		.employers { gap: 5px 10px; font-size: 13px; }
+		.employers strong + strong::before { margin-right: 10px; }
+		.stats div { padding-left: 20px; }
+	}
+	@media (min-width: 741px) and (max-width: 940px) {
+		.hero { grid-template-columns: minmax(360px, 1.15fr) 1fr; }
+		.employers { gap: 4px 7px; font-size: 12px; }
+		.employers strong + strong::before { margin-right: 7px; }
+		.hero-actions { gap: 8px; }
+		.hero-actions .btn { padding: 12px 14px; }
+		.stats div { padding-left: 12px; }
+		.stats dt { font-size: 12px; }
+	}
+	@media (max-width: 740px) {
+		.hero { grid-template-columns: 1fr; padding: 36px 0 24px; }
+		.illustration { width: min(100%, 390px); margin: 16px auto 0; }
+		.hero-description { max-width: 600px; }
+		.stats { grid-template-columns: 1fr 1fr; gap: 24px 0; }
+		.stats div:nth-child(odd) { padding: 0; border-left: none; }
+	}
+	@media (max-width: 520px) {
+		.hero-actions { gap: 6px; }
+		.hero-actions .btn { padding: 12px; min-height: 44px; font-size: 13px; gap: 6px; }
+		.employers { gap: 3px 8px; margin-top: 22px; }
+		.employers strong + strong::before { margin-right: 8px; }
+		.employers span { width: 100%; font-size: 12px; }
+		.details { font-size: 12px; gap: 12px; }
+		.location { padding-left: 12px; }
+		.stats dt { font-size: 12px; }
+		.stats dd { gap: 9px; }
+		.section-heading { align-items: center; gap: 12px; }
+		.section-link { font-size: 13px; }
+	}
+	@media (max-width: 355px) {
+		.hero-actions .btn { padding: 10px 7px; }
+		.hero-actions .btn :global(svg) { display: none; }
+		.social { width: 30px; }
+	}
 
 	.roles { margin: 0; padding: 0; border-top: 1px solid var(--line); list-style: none; }
 	.roles li { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 6px 48px; padding: 24px 0; border-bottom: 1px solid var(--line); }

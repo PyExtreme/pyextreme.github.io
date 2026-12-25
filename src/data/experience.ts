@@ -110,7 +110,7 @@ export const founder: Role = {
 	company: 'MarketLane AI',
 	role: 'Founder · in parallel',
 	brief: '',
-	summary: 'A market-intelligence platform for technical analysts and swing traders. I built it and run it.',
+	summary: 'A real-time market intelligence platform for technical analysts and swing traders. I built it and run it.',
 	metrics: [
 		{ value: '90%', label: 'Hit rate on top setups' },
 		{ value: '$4.5', label: 'Per 1,000-symbol scan' },
