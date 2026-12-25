@@ -173,6 +173,7 @@ main { min-height: 60vh; }
 	.section-block { padding: 56px 0 64px; }
 	.listing-page { padding: 40px 0 88px; }
 	.display-1 { margin-bottom: 20px; }
+	.chip { border-radius: 12px; white-space: normal; }
 }
 
 .status-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }

@@ -2,174 +2,123 @@
 import { getCollection } from 'astro:content';
 import BaseLayout from '../layouts/BaseLayout.astro';
 import ProjectCard from '../components/ProjectCard.astro';
-import ContributionCard from '../components/ContributionCard.astro';
 import PostCard from '../components/PostCard.astro';
+import StackMap from '../components/StackMap.astro';
 import StatStrip from '../components/StatStrip.astro';
 import ContactPanel from '../components/ContactPanel.astro';
-import { site, keepIdentifiers } from '../data/site';
-import { byScore } from '../data/contribution-score';
+import { site } from '../data/site';
+import { experience } from '../data/experience';
+import { highlights, upstreamStats } from '../data/upstream';
 
 const projects = (await getCollection('projects', ({ data }) => !data.draft && data.listed)).sort((a, b) => a.data.order - b.data.order);
-const contributions = (await getCollection('contributions', ({ data }) => !data.draft)).sort(byScore);
-const posts = (await getCollection('blog', ({ data }) => !data.draft)).sort((a, b) => b.data.date.localeCompare(a.data.date));
-const merged = contributions.filter((c) => c.data.prMerged || c.data.status === 'Upstream Recognised' || c.data.status === 'Approved').length;
-const repositories = new Set(contributions.map((c) => c.data.repository)).size;
-const stats = [
-	{ value: '10+', label: 'Production AI systems shipped' },
-	{ value: 'Millions', label: 'Users, products & transactions served by production AI systems' },
-	{ value: contributions.length, label: 'Upstream contributions' },
-	{ value: merged, label: 'Merged upstream' },
-];
-const latest = contributions
-	.filter((c) => c.data.prMerged)
-	.reduce((a, b) => (b.data.date > a.data.date ? b : a));
-const latestDate = new Date(`${latest.data.date}T00:00:00`).toLocaleDateString('en-US', { year: 'numeric', month: 'short' });
+const contributions = await getCollection('contributions', ({ data }) => !data.draft);
+const posts = (await getCollection('blog', ({ data }) => !data.draft && data.featured)).sort((a, b) => b.data.date.localeCompare(a.data.date));
+const upstream = upstreamStats(contributions);
 
-const areas = [
-	{
-		title: 'Agent systems and evaluation',
-		text: 'Pre-registered, equal-budget comparisons of agent architectures, and context and memory management for long-running agents, measured on graded model answers with per-call cost accounting.',
-		evidence: [
-			{ label: 'AI Incident Commander', href: '/projects/ai-incident-commander/' },
-			{ label: 'Agent Context Engine', href: '/projects/agent-context-engine/' },
-		],
-	},
-	{
-		title: 'Retrieval systems',
-		text: 'Evidence-grounded RAG over SEC filings, with a pre-registered evaluation programme that rejected eleven techniques and shipped two.',
-		evidence: [{ label: 'MarketLane Research', href: '/projects/marketlane-research-rag/' }],
-	},
-	{
-		title: 'AI products in production',
-		text: 'Three generations of a verified LLM scan pipeline, measured on accuracy, cost and latency, for a live market-intelligence product.',
-		evidence: [{ label: 'MarketLane AI', href: '/projects/marketlane-ai/' }],
-	},
-	{
-		title: 'LLM inference and serving',
-		text: 'Memory-safety bounds in KV-cache transfer, batch-invariant kernels, startup and teardown correctness, and error handling inside production inference servers.',
-		evidence: [
-			{ label: 'NIXL #2520', href: '/open-source/nixl-2520/' },
-			{ label: 'SGLang #56201', href: '/open-source/sglang-56201/' },
-			{ label: 'llm-d-inference-sim #801', href: '/open-source/llm-d-inference-sim-801/' },
-		],
-	},
-	{
-		title: 'Request routing and AI gateways',
-		text: 'Cross-pool failover, prefix-cache-aware routing, prefill/decode disaggregation and agent session placement in LLM routers, plus guardrails and spend budgets in AI gateways.',
-		evidence: [
-			{ label: 'Dynamo #18073', href: '/open-source/dynamo-18073/' },
-			{ label: 'llm-d-router #4331', href: '/open-source/llm-d-router-4331/' },
-			{ label: 'LiteLLM #50898', href: '/open-source/litellm-50898/' },
-			{ label: 'Semantic Router #8168', href: '/open-source/semantic-router-8168/' },
-		],
-	},
-	{
-		title: 'Technical leadership',
-		text: 'Setting architecture and evaluation standards for a team, leading hard problems through other engineers, and getting changes accepted by maintainers at other companies.',
-		evidence: [{ label: 'How I lead', href: '/about/#leadership' }],
-	},
+const stats = [
+	{ value: '500K', label: 'Answer-sheet pages graded a month' },
+	{ value: '300+', label: 'Analysts using my text-to-SQL copilot' },
+	{ value: '45%', label: 'Fewer card-fraud chargebacks' },
+	{ value: upstream.merged, label: `Merged upstream, of ${upstream.total} contributions` },
 ];
 ---
 
 <BaseLayout>
 	<main id="main" class="home">
 		<section class="hero" aria-labelledby="intro-title">
-			<div class="hero-intro">
-				<p class="eyebrow">{site.name} · {site.role} · {site.yearsExperience} years in production AI</p>
-				<h1 id="intro-title" class="hero-title">AI systems built end to end, from the agent down to the inference stack.</h1>
-				<p class="hero-description">
-					I design, build and operate AI products across the whole stack: agents and retrieval, the evaluation that decides
-					what ships, and the serving and infrastructure underneath. Recent work: a live market-intelligence product, a
-					retrieval platform over SEC filings, and upstream fixes across vLLM, SGLang, NVIDIA Dynamo, llm-d and LiteLLM.
-				</p>
-				<div class="btn-row">
-					<a class="btn btn-primary" href="/projects/">See the work</a>
-					<a class="btn" href="/open-source/">Open-source contributions</a>
-					{site.email && <a class="btn" href={`mailto:${site.email}`}>Get in touch</a>}
+			<p class="hero-id"><strong>{site.name}</strong> {site.role}, {site.location}</p>
+			<h1 id="intro-title" class="hero-title">I build production AI systems and fix the inference stack under them.</h1>
+			<p class="hero-description">
+				{site.yearsExperience}+ years at Amazon, Meesho, Paytm, Innovaccer and PhysicsWallah, where I now lead a team building agentic
+				grading. I also contribute to the software that serves LLMs: NVIDIA Dynamo, llm-d, vLLM, SGLang and LiteLLM.
+			</p>
+			<div class="btn-row">
+				<a class="btn btn-primary" href={`mailto:${site.email}`}>Email me</a>
+				<a class="btn" href={site.linkedin} target="_blank" rel="me noopener noreferrer">LinkedIn<span aria-hidden="true"> ↗</span></a>
+				<a class="btn" href={site.github} target="_blank" rel="me noopener noreferrer">GitHub<span aria-hidden="true"> ↗</span></a>
+			</div>
+			<p class="hero-open">{site.openTo}</p>
+		</section>
+
+		<StatStrip items={stats} />
+
+		<section class="section-block first" aria-labelledby="stack-title">
+			<div class="section-heading">
+				<div>
+					<h2 id="stack-title" class="display-2">Where I work in the stack</h2>
+					<p class="section-intro">An LLM request passes through all five layers. I have built or fixed something in each one.</p>
 				</div>
-				<p class="hero-employers">
-					<span class="hero-employers-label">Experience</span>
-					{site.employers.map((name) => <span class="hero-employer">{name}</span>)}
-				</p>
 			</div>
-			<div class="hero-proof">
-				<StatStrip items={stats} columns={2} />
-				<p class="hero-highlight">
-					<span class="hero-highlight-label">Latest {latest.data.prMerged ? 'merged upstream' : 'contribution'} · {latest.data.repository} {latest.data.issueNumber} · {latestDate}</span>
-					<a href={`/open-source/${latest.id}/`} set:html={keepIdentifiers(latest.data.highlight ?? latest.data.title)} />
-				</p>
+			<StackMap />
+		</section>
+
+		<section class="section-block" aria-labelledby="experience-title">
+			<div class="section-heading">
+				<h2 id="experience-title" class="display-2">Experience</h2>
+				<a class="section-link" href="/about/#experience">Full experience →</a>
 			</div>
+			<ol class="roles">
+				{experience.map((job) => (
+					<li>
+						<p class="role-period">{job.period}</p>
+						<div>
+							<h3>{job.company} <span>{job.role}</span></h3>
+							<p>{job.brief}</p>
+						</div>
+					</li>
+				))}
+			</ol>
 		</section>
 
 		<section class="section-block" aria-labelledby="selected-work-title">
 			<div class="section-heading">
-				<div>
-					<p class="eyebrow">01 / Case studies</p>
-					<h2 id="selected-work-title" class="display-2">Selected work</h2>
-				</div>
-				<a class="section-link" href="/projects/">All projects →</a>
+				<h2 id="selected-work-title" class="display-2">Selected work</h2>
+				<a class="section-link" href="/projects/">All {projects.length} case studies →</a>
 			</div>
 			<div class="project-list">
-				{projects.map((project, index) => (
-					<ProjectCard
-						number={String(index + 1).padStart(2, '0')}
-						title={project.data.title}
-						description={project.data.description}
-						href={`/projects/${project.id}/`}
-						chips={[project.data.kind, String(project.data.year), ...project.data.stack.slice(0, 2)]}
-					/>
-				))}
+				{projects.slice(0, 4).map((project) => <ProjectCard project={project} />)}
 			</div>
 		</section>
 
 		<section class="section-block" aria-labelledby="open-source-title">
 			<div class="section-heading">
 				<div>
-					<p class="eyebrow">02 / Open source</p>
-					<h2 id="open-source-title" class="display-2">Upstream contributions</h2>
+					<h2 id="open-source-title" class="display-2">Open source</h2>
+					<p class="section-intro">
+						{upstream.total} contributions across {upstream.repositories} repositories in the LLM serving stack. Each has a write-up with the root cause and the test that reproduces it.
+					</p>
 				</div>
-				<a class="section-link" href="/open-source/">All {contributions.length} contributions across {repositories} repositories →</a>
+				<a class="section-link" href="/open-source/">All contributions →</a>
 			</div>
-			<div class="contribution-list">
-				{contributions.slice(0, 3).map((contribution) => <ContributionCard contribution={contribution} />)}
-			</div>
+			<table class="fixes">
+				<thead>
+					<tr><th scope="col">Project</th><th scope="col">What was going wrong</th><th scope="col">What I changed</th></tr>
+				</thead>
+				<tbody>
+					{highlights.map((h) => (
+						<tr>
+							<th scope="row">{h.project}</th>
+							<td>{h.problem}</td>
+							<td><a href={`/open-source/${h.id}/`}>{h.change}</a></td>
+						</tr>
+					))}
+				</tbody>
+			</table>
 		</section>
 
-		{posts.length > 0 && (
-			<section class="section-block" aria-labelledby="blog-title">
-				<div class="section-heading">
-					<div>
-						<p class="eyebrow">03 / Blog</p>
-						<h2 id="blog-title" class="display-2">Experiments and learnings</h2>
-					</div>
-					<a class="section-link" href="/blog/">All posts →</a>
-				</div>
-				<div class="contribution-list">
-					{posts.slice(0, 3).map((post) => (
-						<PostCard title={post.data.title} description={post.data.description} href={`/blog/${post.id}/`} date={post.data.date} tags={post.data.tags.slice(0, 3)} />
-					))}
-				</div>
-			</section>
-		)}
-
-		<section class="section-block" aria-labelledby="areas-title">
+		<section class="section-block" aria-labelledby="blog-title">
 			<div class="section-heading">
 				<div>
-					<p class="eyebrow">{posts.length > 0 ? '04' : '03'} / Technical areas</p>
-					<h2 id="areas-title" class="display-2">Across the stack</h2>
+					<h2 id="blog-title" class="display-2">Writing</h2>
+					<p class="section-intro">Experiments I ran myself, with the numbers and the mistakes.</p>
 				</div>
+				<a class="section-link" href="/blog/">All posts →</a>
 			</div>
-			<ul class="area-list">
-				{areas.map((area) => (
-					<li class="area">
-						<h3>{area.title}</h3>
-						<p>{area.text}</p>
-						<p class="area-evidence">
-							{area.evidence.map((item) => <a href={item.href}>{item.label}</a>)}
-						</p>
-					</li>
+			<div class="post-list">
+				{posts.map((post) => (
+					<PostCard title={post.data.title} description={post.data.description} href={`/blog/${post.id}/`} date={post.data.date} tags={post.data.tags.slice(0, 3)} />
 				))}
-			</ul>
+			</div>
 		</section>
 
 		<ContactPanel />
@@ -177,50 +126,48 @@ const areas = [
 </BaseLayout>
 
 <style>
-	.hero {
-		display: grid;
-		grid-template-columns: minmax(0, 1.35fr) minmax(300px, 1fr);
-		gap: 48px 72px;
-		align-items: center;
-		padding: clamp(40px, 6vw, 72px) 0 clamp(40px, 6vw, 64px);
-	}
+	.home { padding-bottom: 96px; }
+	.hero { padding: clamp(48px, 7vw, 88px) 0 clamp(40px, 6vw, 72px); }
+	.hero-id { margin: 0 0 20px; color: var(--muted); font-size: 17px; }
+	.hero-id strong { margin-right: 6px; color: var(--ink); }
 	.hero-title {
-		margin: 0 0 20px;
-		font-size: clamp(32px, 4.2vw, 54px);
+		max-width: 21ch;
+		margin: 0 0 24px;
+		font-size: clamp(38px, 6.6vw, 80px);
 		font-weight: 700;
-		line-height: 1.08;
-		letter-spacing: -0.035em;
+		line-height: 1.02;
+		letter-spacing: -0.045em;
 		text-wrap: balance;
 	}
-	.hero-description { max-width: 560px; margin: 0 0 28px; color: var(--ink-soft); font-size: 17px; line-height: 1.65; text-wrap: pretty; }
-	.home { padding-bottom: 96px; }
-	.hero-employers { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 18px; margin: 28px 0 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
-	.hero-employers-label { color: var(--muted); font: 500 11px/1.5 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; }
-	.hero-employer { color: var(--ink-soft); }
-	.hero-proof { display: grid; gap: 20px; }
-	.hero-highlight { display: grid; gap: 6px; margin: 0; font-size: 15px; line-height: 1.45; }
-	.hero-highlight-label { color: var(--muted); font: 500 11px/1.5 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; }
-	.hero-highlight a { color: var(--ink); font-weight: 600; text-decoration: none; }
-	.hero-highlight a:hover { text-decoration: underline; text-decoration-color: var(--accent-deep); }
-	.contribution-list { border-top: 1px solid var(--line); }
-	.area-list {
-		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-		gap: 0 48px;
-		margin: 0;
-		padding: 0;
-		list-style: none;
-		border-top: 1px solid var(--line);
-	}
-	.area { padding: 24px 0 28px; border-bottom: 1px solid var(--line); }
-	.area h3 { margin: 0 0 8px; font-size: 19px; font-weight: 700; letter-spacing: -0.02em; }
-	.area p { margin: 0 0 12px; color: var(--ink-soft); font-size: 15px; line-height: 1.55; }
-	.area-evidence { display: flex; flex-wrap: wrap; gap: 6px 16px; font: 500 12px var(--font-mono); }
-	.area-evidence a { color: var(--ink); }
-	@media (max-width: 900px) {
-		.hero { grid-template-columns: 1fr; gap: 36px; }
-	}
-	@media (max-width: 640px) {
-		.hero { padding-top: 36px; }
+	.hero-description { max-width: 62ch; margin: 0 0 32px; color: var(--ink-soft); font-size: clamp(17px, 1.6vw, 20px); line-height: 1.6; text-wrap: pretty; }
+	.hero-open { display: flex; align-items: center; gap: 10px; margin: 24px 0 0; color: var(--ink-soft); font-size: 15px; }
+	.hero-open::before { content: ''; flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--accent-deep); }
+	.first { border-top: 0; }
+	.section-intro { max-width: 60ch; margin: 12px 0 0; color: var(--ink-soft); font-size: 17px; line-height: 1.55; text-wrap: pretty; }
+
+	.roles { margin: 0; padding: 0; border-top: 1px solid var(--line); list-style: none; }
+	.roles li { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 6px 48px; padding: 24px 0; border-bottom: 1px solid var(--line); }
+	.role-period { margin: 4px 0 0; color: var(--muted); font-size: 14px; }
+	.roles h3 { margin: 0 0 6px; font-size: 20px; font-weight: 700; line-height: 1.3; letter-spacing: -0.02em; }
+	.roles h3 span { margin-left: 8px; color: var(--muted); font-size: 16px; font-weight: 500; letter-spacing: -0.01em; }
+	.roles div p { max-width: 66ch; margin: 0; color: var(--ink-soft); line-height: 1.6; text-wrap: pretty; }
+
+	.fixes { width: 100%; border-collapse: collapse; text-align: left; }
+	.fixes th, .fixes td { padding: 18px 32px 18px 0; border-bottom: 1px solid var(--line); font-size: 16px; line-height: 1.5; vertical-align: top; }
+	.fixes thead th { padding: 0 32px 12px 0; color: var(--muted); font-size: 14px; font-weight: 500; }
+	.fixes tbody th { width: 210px; font-weight: 700; letter-spacing: -0.01em; }
+	.fixes td { color: var(--ink-soft); }
+	.fixes td:last-child { width: 34%; padding-right: 0; }
+	.fixes td a { color: var(--ink); font-weight: 600; text-decoration-color: var(--line-strong); }
+	.post-list { border-top: 1px solid var(--line); }
+
+	@media (max-width: 760px) {
+		.roles li { grid-template-columns: 1fr; }
+		.roles h3 span { display: block; margin: 2px 0 0; }
+		.fixes thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+		.fixes, .fixes tbody, .fixes tr, .fixes tbody th, .fixes td { display: block; width: auto; }
+		.fixes tbody { border-top: 1px solid var(--line); }
+		.fixes tr { padding: 18px 0; border-bottom: 1px solid var(--line); }
+		.fixes tbody th, .fixes td, .fixes td:last-child { width: auto; padding: 0 0 4px; border: 0; }
 	}
 </style>

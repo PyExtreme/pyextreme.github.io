@@ -5,7 +5,7 @@ description: "Evidence-grounded retrieval over SEC filings, and the measurement 
 lede: "A production-style equity-research system over SEC filings: content-addressed idempotent ingestion, PostgreSQL with pgvector, FastAPI on Cloud Run, OpenTelemetry end to end. The more important half is the measurement system around it. I built that after the first obvious upgrade made answers worse, and I could only tell because I had started to measure properly."
 year: 2026
 updated: "2026-11-03"
-order: 2
+order: 4
 kind: "Infrastructure"
 stack:
   - "Python 3.12"
@@ -17,6 +17,10 @@ stack:
   - "OpenTelemetry + Phoenix"
   - "SEC EDGAR + XBRL"
 outcome: "Two deterministic changes cleared pre-registered bars: an issuer-aware selector (+10 / −0 on complete evidence, p = 0.002) and an XBRL numeric route (16/17 vs 9/17 judged correct, p = 0.039). Eleven techniques rejected with mechanisms, for about $40 of total model spend."
+metric:
+  value: "76 → 17"
+  label: "wrong-company passages out of 400"
+cardSummary: "RAG over 3,783 SEC filings. Hybrid search made the answers worse. 13 pre-registered experiments found the cause, two changes shipped and eleven were rejected."
 links:
   - label: "Technical blog: the full experiment record"
     href: "/projects/marketlane-research-record/"

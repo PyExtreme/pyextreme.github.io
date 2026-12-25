@@ -2,16 +2,15 @@ export const site = {
 	name: 'Ankit Jha',
 	role: 'Staff AI Engineer',
 	yearsExperience: 7,
-	summary: 'End-to-end AI systems: agents, retrieval, evaluation, inference and infrastructure',
+	summary: 'AI systems and LLM inference infrastructure',
 	description:
-		'Ankit Jha is a Staff AI Engineer with 7 years of experience building AI systems end to end: agents, retrieval and evaluation, down to LLM inference, request routing and the infrastructure underneath.',
+		'Ankit Jha is a Staff AI Engineer with 7+ years at Amazon, Meesho, Paytm, Innovaccer and PhysicsWallah. He builds production AI systems, from agents and retrieval down to LLM inference and request routing.',
 	url: 'https://pyextreme.github.io',
 	github: 'https://github.com/PyExtreme',
-	linkedin: 'https://www.linkedin.com/in/ankitjha-42',
+	linkedin: 'https://www.linkedin.com/in/ankit-jha42',
 	email: 'ankitjha.email@gmail.com',
-	/** TODO: add a résumé PDF under public/ and set its path here, e.g. '/ankit-jha-resume.pdf'. */
-	resume: '',
-	employers: ['PhysicsWallah', 'Paytm', 'Meesho', 'Amazon'],
+	location: 'New Delhi, India',
+	openTo: 'Open to senior, staff and lead roles in AI systems',
 };
 
 export const navLinks = [

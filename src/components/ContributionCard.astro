@@ -12,7 +12,7 @@ const status = d.prMerged ? 'Merged' : d.status;
 const href = `/open-source/${contribution.id}/`;
 ---
 
-<article class="contribution" data-date={d.date} data-complexity={d.complexity} data-status={status}>
+<article class="contribution" data-date={d.date} data-complexity={d.complexity} data-status={status} data-project={d.repository}>
 	<div class="contribution-main">
 		<p class="contribution-repo">
 			<a href={d.repositoryUrl} target="_blank" rel="noopener noreferrer">{d.repository}</a>
@@ -48,7 +48,7 @@ const href = `/open-source/${contribution.id}/`;
 	.contribution-repo { margin: 0 0 8px; font: 500 12px var(--font-mono); }
 	.contribution-repo a { color: var(--ink); text-decoration: none; }
 	.contribution-repo a:hover { text-decoration: underline; }
-	.contribution-ref { color: var(--muted); }
+	.contribution-ref { margin-left: 0.6em; color: var(--muted); }
 	.contribution-title { margin: 0 0 8px; font-size: 21px; font-weight: 700; letter-spacing: -0.03em; line-height: 1.2; text-wrap: balance; }
 	.contribution-title a { text-decoration: none; }
 	.contribution-title a:hover { text-decoration: underline; text-decoration-color: var(--accent-deep); text-underline-offset: 5px; }
@@ -69,7 +69,7 @@ const href = `/open-source/${contribution.id}/`;
 	.contribution-links { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0; font: 500 12px var(--font-mono); }
 	.contribution-links a { color: var(--ink); }
 	@media (max-width: 760px) {
-		.contribution { grid-template-columns: 1fr; gap: 12px; padding: 20px 0; }
+		.contribution { grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 20px 0; }
 		.contribution-title { font-size: 19px; }
 		.contribution-summary { -webkit-line-clamp: 3; line-clamp: 3; }
 		.contribution-side { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px 16px; }

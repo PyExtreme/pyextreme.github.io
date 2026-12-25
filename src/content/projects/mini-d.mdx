@@ -1,0 +1,90 @@
+---
+title: "mini-d"
+headline: "Routing LLM requests to the pod that already has the prompt"
+description: "A small LLM serving platform on Kubernetes with its own endpoint picker. Sending a request to the pod that already cached its prompt cut median time to first token from 445 ms to 46 ms against a plain Service, on simulated model servers."
+lede: "I contribute to llm-d, which decides which model server should take each request. To understand it properly I built a small version from scratch: an Envoy-based picker, the Kubernetes platform around it and a benchmark. The benchmark also shows where this kind of routing makes things worse."
+year: 2026
+updated: "2026-12-25"
+order: 2
+kind: "Infrastructure"
+stack:
+  - "Kubernetes"
+  - "Go"
+  - "Envoy ext-proc"
+  - "vLLM"
+  - "gRPC"
+  - "Helm + Argo CD"
+outcome: "With more prompts than one pod can cache, prefix-aware routing cut median time to first token from 445 ms to 46 ms and raised cache hits from 45% to 94%. With only a few prompts it did not help, and p99 got worse."
+metric:
+  value: "445 → 46 ms"
+  label: "median time to first token against a plain Service, simulated pods"
+cardSummary: "A small LLM serving platform on Kubernetes. Its endpoint picker scores pods on queue length, KV-cache use and how much of the prompt they have already seen."
+links:
+  - label: "GitHub"
+    href: "https://github.com/PyExtreme/mini-d"
+---
+
+**TL;DR**
+
+- A Kubernetes Service spreads LLM requests evenly. That wastes work, because a pod that has already processed a long prompt can reuse its KV cache and answer much sooner.
+- I wrote an **endpoint picker** that Envoy calls for every request. It scores each pod on queue length, KV-cache use and how much of the prompt the pod has seen.
+- With 16 long system prompts at 9 requests a second, **median time to first token fell from 445 ms to 46 ms**, and cached prompt tokens rose from 45% to 94%.
+- With only 4 prompts the picker **did not help, and p99 went from 570 ms to 737 ms**.
+- The model servers are simulators. The result is about routing. Real GPUs will give different numbers.
+
+## The problem
+
+Many LLM requests share a long beginning, such as a system prompt or a tool list. A model server that has already computed that beginning keeps it in its KV cache and only has to process the new part.
+
+A plain Service knows nothing about this. It sends the next request to any ready pod, and a pod without the prefix computes all of it again. Even spreading has a second cost, because LLM requests vary so much in length that a pod with few connections can still have a long queue.
+
+## How a request is routed
+
+1. Envoy receives the request and streams its headers and body to the picker over gRPC (`ext_proc`).
+2. The picker splits the prompt into blocks of 256 characters, about 64 tokens. Each block's hash covers the model name and everything before it. Two requests share a hash only when their prompts match up to that point.
+3. It scores every pod that has fresh metrics.
+4. It returns a header naming the chosen pod, and Envoy sends the request there.
+
+```text
+score = 1 × (1 − queue / longest queue)
+      + 1 × (1 − KV-cache use)
+      + 3 × (share of the prompt this pod has seen)
+```
+
+The picker finds pods through a headless Service and reads each one's `/metrics` page every 100 ms. If no pod has metrics from the last second it returns a 503.
+
+## Three decisions that mattered
+
+**Count requests the metrics cannot see yet.** Metrics are up to 100 ms old. In a burst, every request would see the same empty queue and pick the same pod. The picker adds its own recent picks to each pod's queue until a later scrape has had time to include them.
+
+**Let a busy pod lose its claim on a prompt.** If the cache always wins, one popular prompt sends all of its traffic to one pod. Once a pod's queue passes a limit (5 by default), its prefix match stops counting and the request can go elsewhere.
+
+**Treat the prefix index as a guess.** The picker remembers which blocks it sent to each pod and drops the least recently used. The pod never confirms what it still holds. A production system can listen to the engine's cache events for that, which is the area of llm-d where I [fixed over-credited cache hits](/open-source/llm-d-router-4331/).
+
+## Results
+
+The same requests went to three setups at the same moments, with 3 pods each. Every row is 3 runs of 300 requests, and none failed.
+
+| Load | Setup | p50 | p90 | p99 | Cache hits |
+|---|---|---|---|---|---|
+| 16 prompts, 9 req/s | Service | 445 ms | 617 ms | 1079 ms | 45% |
+| | Picker, queue + KV | 445 ms | 447 ms | 711 ms | 46% |
+| | **Picker + prefix** | **46 ms** | **226 ms** | **530 ms** | **94%** |
+| 16 prompts, 14 req/s | Service | 1113 ms | 2819 ms | 3803 ms | 46% |
+| | Picker, queue + KV | 946 ms | 1783 ms | 2265 ms | 45% |
+| | **Picker + prefix** | **180 ms** | **663 ms** | **1034 ms** | **90%** |
+| 4 prompts, 9 req/s | Service | 45 ms | 254 ms | 570 ms | 93% |
+| | Picker, queue + KV | 46 ms | 48 ms | 447 ms | 93% |
+| | **Picker + prefix** | **46 ms** | **271 ms** | **737 ms** | **96%** |
+
+Prefix routing wins when there are more prompts than one pod can cache. With four prompts, every pod soon holds all of them. Waiting behind the pod that has the prompt then costs more than it saves.
+
+The queue limit has the same tension. Lowering it from 5 to 1 improved p99 at 9 requests a second (557 ms to 448 ms) and hurt it at 14 (1025 ms to 1730 ms), where cache hits dropped from 90% to 62%.
+
+## What this does not show
+
+- The pods run [llm-d-inference-sim](https://github.com/llm-d/llm-d-inference-sim) on one 4-vCPU node. Time to first token there is a formula: 30 ms plus 0.2 ms for each uncached token.
+- Each simulated pod caches 16k tokens and the prompts are about 2,000 tokens long. Other sizes will move the numbers.
+- It says nothing about how fast vLLM is.
+
+The load generator, raw results and plotting script are in the [bench folder](https://github.com/PyExtreme/mini-d/tree/main/bench).

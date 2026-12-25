@@ -5,32 +5,31 @@ import PageHeader from '../../components/PageHeader.astro';
 import StatStrip from '../../components/StatStrip.astro';
 import ContributionCard from '../../components/ContributionCard.astro';
 import { byScore } from '../../data/contribution-score';
+import { earlier, isMerged, upstreamStats } from '../../data/upstream';
 
 const contributions = (await getCollection('contributions', ({ data }) => !data.draft)).sort(byScore);
-const merged = contributions.filter((c) => c.data.prMerged || c.data.status === 'Upstream Recognised' || c.data.status === 'Approved').length;
-const open = contributions.filter((c) => !c.data.prMerged && c.data.status === 'PR Open').length;
-const repositories = new Set(contributions.map((c) => c.data.repository.split('/')[0])).size;
+const upstream = upstreamStats(contributions);
 const stats = [
-	{ value: contributions.length, label: 'Upstream contributions' },
-	{ value: merged, label: 'Merged upstream' },
-	{ value: open, label: 'Pull requests open' },
-	{ value: repositories, label: 'Repositories' },
+	{ value: upstream.total, label: 'Upstream contributions' },
+	{ value: upstream.merged, label: 'Merged upstream' },
+	{ value: upstream.open, label: 'Pull requests open' },
+	{ value: new Set(contributions.map((c) => c.data.repository.split('/')[0])).size, label: 'Organizations' },
 ];
 
-const isMerged = (c: (typeof contributions)[number]) => c.data.prMerged || c.data.status === 'Merged' || c.data.status === 'Upstream Recognised' || c.data.status === 'Approved';
 const statusOptions = [
 	{ value: 'All', label: 'All', count: contributions.length },
 	{ value: 'Merged', label: 'Merged', count: contributions.filter(isMerged).length },
 	{ value: 'PR Open', label: 'PR open', count: contributions.filter((c) => !isMerged(c) && c.data.status === 'PR Open').length },
 	{ value: 'Other', label: 'In progress', count: contributions.filter((c) => !isMerged(c) && c.data.status !== 'PR Open').length },
 ].filter((option) => option.count > 0);
+const projectOptions = [...new Set(contributions.map((c) => c.data.repository))].sort((a, b) => a.localeCompare(b));
 const complexityOptions = ['Hard', 'Medium', 'Simple'].filter((level) => contributions.some((c) => c.data.complexity === level));
 ---
 
-<BaseLayout title="Open source" description="Upstream contributions across the open-source LLM stack: vLLM, llm-d, NVIDIA Dynamo and LiteLLM. Inference correctness, request routing, flow control and caching fixes, each with a write-up.">
+<BaseLayout title="Open source" description="Upstream contributions to vLLM, SGLang, llm-d, NVIDIA Dynamo, NIXL and LiteLLM: inference correctness, request routing, flow control and caching, each with a write-up.">
 	<main id="main" class="listing-page">
 		<PageHeader eyebrow="Open source" title="Upstream contributions">
-			<p>I build AI systems end to end, and I fix the layer underneath them when it breaks. These are my contributions to vLLM, llm-d, NVIDIA Dynamo and LiteLLM: inference correctness, request routing, flow control and caching. Each has a write-up with the root cause and the test that reproduces it.</p>
+			<p>I build AI systems end to end, and I fix the layer underneath them when it breaks. Most of these changes are in the path of an LLM request: gateways, routing, caching, inference engines and KV transfer. Each write-up has the root cause and the test that reproduces it.</p>
 		</PageHeader>
 		<StatStrip items={stats} />
 		<section class="contributions" aria-labelledby="contributions-title">
@@ -50,6 +49,13 @@ const complexityOptions = ['Hard', 'Medium', 'Simple'].filter((level) => contrib
 							{complexityOptions.map((level) => <button type="button" data-value={level} aria-pressed="false">{level}</button>)}
 						</div>
 					)}
+					<label class="project-filter">
+						<span>Project</span>
+						<select id="project-filter">
+							<option value="All">All projects</option>
+							{projectOptions.map((name) => <option value={name}>{name}</option>)}
+						</select>
+					</label>
 					<div class="segmented" role="group" aria-label="Sort order" data-filter="order">
 						<button type="button" data-value="top" aria-pressed="true">Top</button>
 						<button type="button" data-value="desc" aria-pressed="false">Latest</button>
@@ -61,6 +67,20 @@ const complexityOptions = ['Hard', 'Medium', 'Simple'].filter((level) => contrib
 				{contributions.map((contribution) => <ContributionCard contribution={contribution} />)}
 			</div>
 			<p class="contribution-empty" id="contribution-empty" hidden>No contributions match these filters.</p>
+		</section>
+		<section class="earlier" aria-labelledby="earlier-title">
+			<h2 id="earlier-title" class="display-2">Earlier work, 2019 to 2020</h2>
+			<ul>
+				{earlier.map((item) => (
+					<li>
+						<h3>{item.project}</h3>
+						<p>{item.text}</p>
+						<p class="earlier-links">
+							{item.links.map((l) => <a href={l.href} target="_blank" rel="noopener noreferrer">{l.label}<span aria-hidden="true"> ↗</span></a>)}
+						</p>
+					</li>
+				))}
+			</ul>
 		</section>
 	</main>
 </BaseLayout>
@@ -85,7 +105,18 @@ const complexityOptions = ['Hard', 'Medium', 'Simple'].filter((level) => contrib
 	.segmented .count { opacity: 0.65; }
 	.contribution-list { border-top: 1px solid var(--line); }
 	.contribution-empty { padding: 32px 0; color: var(--muted); border-bottom: 1px solid var(--line); }
+	.project-filter { display: inline-flex; align-items: center; gap: 8px; padding: 3px 14px; border: 1px solid var(--line-strong); border-radius: 999px; color: var(--muted); font: 500 12px/1 var(--font-mono); }
+	.project-filter select { max-width: 210px; padding: 7px 0; border: 0; background: var(--paper); color: var(--ink); font: inherit; cursor: pointer; }
+	.earlier { padding-top: 72px; }
+	.earlier .display-2 { margin-bottom: 24px; font-size: clamp(24px, 3vw, 32px); }
+	.earlier ul { margin: 0; padding: 0; border-top: 1px solid var(--line); list-style: none; }
+	.earlier li { display: grid; grid-template-columns: 200px minmax(0, 1fr) auto; gap: 6px 32px; padding: 18px 0; border-bottom: 1px solid var(--line); }
+	.earlier h3, .earlier p { margin: 0; font-size: 16px; line-height: 1.5; }
+	.earlier p { color: var(--ink-soft); }
+	.earlier-links { display: flex; gap: 14px; }
+	.earlier-links a { color: var(--ink); font: 500 13px/1.8 var(--font-mono); }
 	@media (max-width: 640px) {
+		.earlier li { grid-template-columns: 1fr; }
 		.contributions { padding-top: 32px; }
 		.segmented button { padding: 8px 10px; }
 	}
@@ -99,7 +130,7 @@ const complexityOptions = ['Hard', 'Medium', 'Simple'].filter((level) => contrib
 	if (list && empty && groups.length > 0) {
 		const cards = Array.from(list.querySelectorAll<HTMLElement>('.contribution'));
 		const ranked = [...cards];
-		const state: Record<string, string> = { status: 'All', complexity: 'All', order: 'top' };
+		const state: Record<string, string> = { status: 'All', complexity: 'All', project: 'All', order: 'top' };
 		const merged = (card: HTMLElement) => /^(Merged|Approved|Upstream Recognised)$/.test(card.dataset.status ?? '');
 		const matchesStatus = (card: HTMLElement) => {
 			if (state.status === 'All') return true;
@@ -113,13 +144,18 @@ const complexityOptions = ['Hard', 'Medium', 'Simple'].filter((level) => contrib
 			let visible = 0;
 			(state.order === 'top' ? ranked : cards.sort((a, b) => direction * (a.dataset.date ?? '').localeCompare(b.dataset.date ?? '')))
 				.forEach((card) => {
-					const show = matchesStatus(card) && (state.complexity === 'All' || card.dataset.complexity === state.complexity);
+					const show = matchesStatus(card) && (state.complexity === 'All' || card.dataset.complexity === state.complexity) && (state.project === 'All' || card.dataset.project === state.project);
 					card.hidden = !show;
 					if (show) visible += 1;
 					list.append(card);
 				});
 			empty.hidden = visible > 0;
 		};
+
+		document.querySelector<HTMLSelectElement>('#project-filter')?.addEventListener('change', (event) => {
+			state.project = (event.target as HTMLSelectElement).value;
+			update();
+		});
 
 		for (const group of groups) {
 			group.addEventListener('click', (event) => {

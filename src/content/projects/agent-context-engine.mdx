@@ -5,7 +5,7 @@ description: "A Python library that decides what a long-running AI agent puts in
 lede: "Long-running agents accumulate far more history than fits in a context window. Sending everything is expensive, eventually impossible, and still misses facts from earlier sessions. I built a context-management library that records everything an agent sees and does, keeps durable memory across sessions, and builds a context that always fits a token budget. Then I measured it against a real model."
 year: 2026
 updated: "2026-11-10"
-order: 4
+order: 5
 kind: "Infrastructure"
 stack:
   - "Python 3.11"
@@ -16,9 +16,11 @@ stack:
   - "Claude API"
   - "pytest"
 outcome: "The adaptive policy answered all 92 benchmark questions correctly from a 900-token context, 70% fewer tokens than sending the full history, which scored 73%. Six experiments, 2,204 graded answers from Claude Opus 5.5, $12.39 of model spend, 131 tests."
-links:
-  - label: "GitHub"
-    href: "https://github.com/PyExtreme/agent-context-engine"
+metric:
+  value: "92 / 92"
+  label: "questions right from a 900-token context"
+cardSummary: "A library that decides what a long-running agent puts in its context. Sending the full history cost far more tokens and scored 73%."
+links: []
 ---
 
 **TL;DR**

@@ -19,6 +19,9 @@ const projects = defineCollection({
 		kind: z.enum(['Product', 'Research', 'Infrastructure', 'Technical blog']),
 		stack: z.array(z.string()).default([]),
 		outcome: z.string().optional(),
+		/** Headline result and one-line summary shown on project cards. */
+		metric: z.object({ value: z.string(), label: z.string() }).optional(),
+		cardSummary: z.string().optional(),
 		links: z.array(link).default([]),
 		draft: z.boolean().default(false),
 		/** Built and linkable, but left out of the project listings (companion pages). */
@@ -68,6 +71,8 @@ const blog = defineCollection({
 		tags: z.array(z.string()).default([]),
 		/** What the reader should know before starting, shown in the post header. */
 		prerequisites: z.string().optional(),
+		/** Shown on the homepage. */
+		featured: z.boolean().default(false),
 		draft: z.boolean().default(false),
 	}),
 });
