@@ -1,0 +1,126 @@
+---
+title: "Bounding a stalled non-streaming round in vLLM's Agentic API gateway"
+description: "Added an opt-in deadline to Agentic API, the Rust gateway in front of vLLM, so that a non-streaming upstream round that stalls after connect ends in a 504 instead of holding the request forever."
+lede: "Once Agentic API had connected to vLLM, a non-streaming round had no time limit at all, so a stalled upstream could hold a request forever. That was a deliberate choice, made because vLLM only sends JSON headers after the whole generation. The hard part was adding a bound without breaking long generations that work today, without losing the tracing and circuit-breaker hooks on the send path, and without claiming more than the code does."
+project: "Agentic API"
+repository: "vllm-project/agentic-api"
+repositoryUrl: "https://github.com/vllm-project/agentic-api"
+issueNumber: "#654"
+contributionType: "Reliability feature"
+technicalArea: "LLM serving gateway / upstream timeouts"
+status: "PR Open"
+prMerged: false
+date: "2026-12-24"
+complexity: "Medium"
+impact: 8
+issueUrl: "https://github.com/vllm-project/agentic-api/issues/654"
+prUrl: "https://github.com/vllm-project/agentic-api/pull/695"
+stack:
+  - "Rust"
+  - "Tokio"
+  - "axum"
+  - "reqwest"
+highlight: "Gave operators an opt-in deadline so a stalled non-streaming vLLM round ends in a 504 instead of hanging"
+shortSummary: "After connect, Agentic API passed a zero (no limit) timeout to both the header wait and the body read of every non-streaming upstream round, so a stalled vLLM held the request forever. I added an opt-in upstream_json_timeout_seconds setting that gives one round's send, headers and body a single deadline and fails with 504 LLM timeout, while keeping the default unbounded as an earlier maintainer review required. The test was written first and hung before the fix, mutation checks prove the wiring, and the PR is open as a draft."
+concepts:
+  - "Opt-in instead of changing a settled default"
+  - "One deadline across several phases"
+  - "Keeping instrumentation on the path you bound"
+  - "Docs that say exactly what the code does"
+  - "Tests that fail when the wiring is removed"
+---
+
+## Context: a stateful gateway in front of vLLM
+
+[Agentic API](https://github.com/vllm-project/agentic-api) is a Rust gateway that sits in front of vLLM. It serves the OpenAI-style Responses API and the Anthropic-style Messages API, runs server-side tools, stores conversation history, and calls the model upstream once per round. A round is either streaming (SSE) or non-streaming (one JSON response).
+
+[Issue #654](https://github.com/vllm-project/agentic-api/issues/654), filed by another contributor from a roadmap review, asks for two things: a total lifetime for a whole request across HTTP, SSE, WebSocket, Messages and background jobs, and a bound on the JSON wait after connect. My PR is "Part of #654" and covers the JSON part only.
+
+## Symptom: a stalled upstream holds the request forever
+
+If vLLM accepts the connection and then stops responding, a non-streaming request never finishes. The gateway task, its response budget and any background state it holds stay pinned.
+
+I reproduced it with a temporary test: an axum upstream whose handler is `std::future::pending()`, a client with only a connect timeout (the same as production), and a call to `fetch_response_json` wrapped in a 3 second test timeout.
+
+```
+cargo test -q -p agentic-server-core --lib repro_654 -- --nocapture
+REPRO_654: still pending after 3s = true
+```
+
+![Before: connect has a 10 second limit, but the header wait and body read both get Duration::ZERO, so a stalled vLLM holds the round forever. After: the header wait uses send_request's chunk_timeout and the body read uses timeout_at with the time left, so send, headers and body share one deadline and the round ends in 504 LLM timeout.](/images/agentic-api-654/round-deadline.svg)
+
+## Root cause: zero timeouts on purpose
+
+`fetch_response_json` in `executor/inference/http/mod.rs` passes `Duration::ZERO` to both `send_request` and `response_text_limited`, and zero means no limit. The shared client in `executor/request.rs` only sets a 10 second connect timeout. So after connect, nothing bounds the header wait or the body read.
+
+This was deliberate. The doc comment says "Generation may finish before headers arrive, so JSON has no header or body idle timeout", because vLLM only sends headers on a non-streaming response once the whole generation is done. An idle timeout there would kill long generations. Two tests pin the behavior (`zero_timeout_json_allows_delayed_headers_and_body` and `streaming_progress_has_no_total_or_semantic_token_deadline`), and it came from PR #540.
+
+The same function is also used by background job rounds, compaction summaries and `/v1/messages` gateway tool rounds, so all of them shared the gap.
+
+## Constraints
+
+- **The default was already settled.** In the #540 review, the code owner for this area asked to drop the total deadline and to keep the JSON path unbounded, and the configuration guide documented "no total inference-round deadline". Changing the default would reverse a maintainer decision and break long generations that work today.
+- **The full issue is feature-sized.** A whole-request lifetime touches four transports, cancellation, telemetry and the executor, which the repo treats as protected core. My first verdict was not to start. I asked the issue author, who said they were not working on it, and I asked the code owner about an opt-in JSON bound. No answer came in two weeks, so I built it as a draft and wrote in the PR that I will close it if the answer is no.
+- **The send path carries hooks.** `send_request` records the `http.client.request` span and, in my circuit breaker PR (#666), settles the breaker when headers arrive. An outer timeout that drops the whole future would skip both.
+- **Deadline math can overflow.** `Instant::now() + round_timeout` panics on very large values.
+
+## Design
+
+I compared four approaches, then ran a design review on the chosen one.
+
+**Chosen: an opt-in bound on one non-streaming round.** A new `ResponsesConfig.upstream_json_timeout`, set from `[responses] upstream_json_timeout_seconds` or `AGENTIC_UPSTREAM_JSON_TIMEOUT_SECONDS`, with environment over file over the default of 0 (off).
+
+Rejected:
+- **A per-request reqwest `.timeout()` for JSON and SSE.** That is the shape #540 removed, and a slow client would look like an upstream 504.
+- **A whole-request lifetime in the executor.** Protected core, and it needs a design decision on the issue first.
+- **A default-on bound.** It breaks long vLLM non-streaming generations that work today.
+- **Separate header and body timeouts.** No use case asked for two settings.
+
+My plan used an `Option<Duration>` and one outer `tokio::time::timeout` around the whole call. The design review changed both. The bound now goes to `send_request` as its existing `chunk_timeout`, so the span and breaker settle stay intact, and the body gets the time left through `timeout_at`. The setting became a `Duration` where zero means off, which matches the repo's convention and lets an environment value of 0 turn off a file value. The review also asked for wiring tests at the callers, fuller docs and a CHANGELOG upgrade note for Rust embedders.
+
+## The fix
+
+```rust
+let deadline = (!round_timeout.is_zero())
+    .then(|| tokio::time::Instant::now().checked_add(round_timeout))
+    .flatten();
+let resp = send_request(client, url, upstream_json, headers, round_timeout).await?;
+let response_headers = processed_response_headers(resp.headers());
+let body = response_text_limited(resp, Duration::ZERO, max_upstream_json_bytes);
+let body = match deadline {
+    Some(deadline) => tokio::time::timeout_at(deadline, body)
+        .await
+        .map_err(|_| llm_transport_error(true))??,
+    None => body.await?,
+};
+```
+
+The deadline is taken before the send, so connect, headers and a successful body all share it. `checked_add` treats an overflow as no deadline. On expiry the round fails with the existing `LLM timeout` error: `504` on a non-streaming request, an Anthropic `api_error` on `/v1/messages`, a `failed` background job, or the stream's error event when a compaction summary runs inside a streaming request. `upstream.rs` and `messages_loop.rs` pass the configured value through.
+
+An independent code review found that my docs overclaimed. A non-success status is read by `send_request`, which applies the bound as a per-chunk wait, and the reviewer measured an error body taking 746 ms against a 100 ms bound. Fixing that in code would change `send_request` for the streaming callers, or bring back the outer timeout that loses the span and breaker settle. So I fixed the text instead: the docs, CHANGELOG, doc comment and commit message now say the single deadline covers a successful body, and an error body (at most 1 MiB) gets the limit per chunk. The docs also say the bound is per round, so a turn with N gateway tool rounds can take N times the limit plus tool time, and that streaming inference, transparent proxy routes and direct inference are not covered.
+
+## Verification
+
+I added the new parameter first, left it unused, and wrote `json_round_timeout_bounds_stalled_headers_and_slow_body`. It failed after 3.01 s with "the round timeout must end the request", which confirmed the hang.
+
+| Test | What it checks |
+|---|---|
+| `json_round_timeout_bounds_stalled_headers_and_slow_body` | stalled headers, and a body that trickles a byte every 30 ms, both end in 504 at a 100 ms bound |
+| `zero_timeout_json_allows_delayed_headers_and_body` | the existing test, now run with both `Duration::ZERO` and `Duration::MAX`, so off stays unbounded and the deadline math does not overflow |
+| `upstream_json_timeout_bounds_a_blocking_round` | Responses wiring through `fetch_blocking_payload` |
+| `messages_gateway_loop_returns_anthropic_timeout_for_a_stalled_upstream_round` | Messages wiring: `504` with an Anthropic `api_error` and message `LLM timeout` |
+| `upstream_json_timeout_is_off_by_default_then_file_then_environment` | default off, file value, env beats file, env 0 turns a file value off, negative values rejected |
+
+Mutation checks: hardcoding `Duration::ZERO` at both callers made both wiring tests fail. Making the body bound per chunk only made the trickle test fail. Both were restored.
+
+Ran locally on macOS: `cargo test` for the core, server and llm-d crates, 3546 passed, 2 failed, 29 ignored. The 2 failures are `messages_test` cases that expect 502 for an unreachable upstream and get 504 on my Mac; they fail the same way with my change stashed. `cargo clippy -D warnings` on those crates is clean and the pre-commit hooks pass. Two rounds of independent code review ended in an approve.
+
+Left to CI: workspace-wide clippy and the `agentic-vllm` crates, which I did not run locally. All tests use a local axum mock upstream; nothing was run against a real vLLM server. The PR is a draft until the code owner is OK with the shape, and it overlaps with #666 in `fetch_response_json`, `ResponsesConfig` and the config docs, so whichever lands second needs a rebase.
+
+## Core concepts this exercised
+
+- **Opt-in instead of changing a settled default.** The unbounded JSON path was a maintainer decision with tests pinning it. An off-by-default setting gave operators a bound without reopening that decision.
+- **One deadline across several phases.** Taking the deadline before the send and handing the remainder to the body read with `timeout_at` gives one total budget instead of a per-phase idle timeout a trickling body can stretch.
+- **Keeping instrumentation on the path you bound.** Reusing `send_request`'s own timeout instead of wrapping it kept tracing spans and circuit breaker accounting correct.
+- **Docs that say exactly what the code does.** When the review showed error bodies were bounded per chunk, narrowing the claim was the smaller, safer change than widening the code.
+- **Tests that fail when the wiring is removed.** Mutation checks proved the caller-level tests catch a missing pass-through and the trickle test catches a per-chunk body bound.

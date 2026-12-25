@@ -1,0 +1,158 @@
+---
+title: "Letting Gemini Live sessions on LiteLLM's /v1/realtime compress context and warn before they end"
+description: "A draft feature so LiteLLM forwards Gemini Live context window compression from session.update, and passes Google's goAway and toolCallCancellation messages to the client as events it can act on."
+lede: "Gemini Live caps an audio session at 15 minutes unless the setup turns on context window compression, and LiteLLM's /v1/realtime bridge silently dropped that setting. It also threw away Google's warning that a connection was about to close and its list of tool calls the user's interruption had cancelled. Adding the events looked like a two-line change, but the bridge keeps per-frame state, and the obvious place to append them would have wiped the item in progress and produced a spurious empty response.done."
+project: "LiteLLM"
+repository: "BerriAI/litellm"
+repositoryUrl: "https://github.com/BerriAI/litellm"
+issueNumber: "#61229"
+contributionType: "Feature"
+technicalArea: "LLM gateway / realtime API translation"
+status: "PR Open"
+prMerged: false
+date: "2026-12-25"
+complexity: "Medium"
+impact: 9
+issueUrl: "https://github.com/BerriAI/litellm/issues/61229"
+prUrl: "https://github.com/BerriAI/litellm/pull/61596"
+stack:
+  - "Python"
+  - "pytest"
+  - "WebSockets"
+  - "Gemini Live API"
+  - "Vertex AI"
+concepts:
+  - "Protocol translation"
+  - "Stateful stream bridges"
+  - "Input validation"
+  - "Vendor extension events"
+  - "Mutation testing"
+shortSummary: "Mapped context_window_compression (or contextWindowCompression) from session.update into the Gemini Live setup, with an invalid_value error for malformed values unless drop_params is set. Google's goAway and toolCallCancellation frames now reach the client as litellm.session.go_away and litellm.function_call.cancelled, added only at the return sites so the bridge's response state is untouched. On the base commit the new tests give 41 failed and 8 passed, the 8 being guard cases; 988 realtime tests pass. Draft PR, not yet tested against the live Gemini API."
+---
+
+## Context: Gemini Live behind an OpenAI-style realtime socket
+
+[LiteLLM](https://github.com/BerriAI/litellm) is a gateway that puts one API in front of many model providers. Its `/v1/realtime` route speaks OpenAI's realtime protocol over a WebSocket and translates each message to and from the provider's own protocol. For Google's Gemini Live, that translation lives in `GeminiRealtimeConfig` in `litellm/llms/gemini/realtime/transformation.py`. `VertexAIRealtimeConfig` subclasses it, so Vertex AI Live sessions go through the same code.
+
+Google limits Live sessions. Without context window compression, an audio-only session can run for 15 minutes and an audio and video session for 2 minutes. Google also sends two server messages that OpenAI's protocol has no match for: `goAway`, with a `timeLeft`, before a planned disconnect, and `toolCallCancellation`, with a list of call ids, when the user interrupts and those tool calls should not run.
+
+[Issue #61229](https://github.com/BerriAI/litellm/issues/61229) asked LiteLLM to let clients turn compression on and to forward both messages.
+
+## Symptom: the setting vanished and so did the warnings
+
+A client that sends `"contextWindowCompression": {"slidingWindow": {}}` in `session.update` gets a normal session event back with no error, but the setting never reaches Google. When Google's limit arrives the socket just closes, with no event beforehand. If the user interrupted a tool call, the app is not told, so it can still run the tool.
+
+The issue's repro script drives the transformation directly. On the base commit:
+
+```text
+{'goAway': {'timeLeft': '50s'}} -> client events: []
+{'toolCallCancellation': {'ids': ['call_1']}} -> client events: []
+setup fields sent to Gemini: ['generationConfig', 'inputAudioTranscription', 'model', 'systemInstruction']
+```
+
+![Before: contextWindowCompression in session.update is dropped by map_openai_params with no error, and Gemini's goAway and toolCallCancellation frames are skipped so the client gets no event. After: the setting is forwarded as setup.contextWindowCompression, goAway becomes litellm.session.go_away with time_left_ms, and each cancelled id becomes a litellm.function_call.cancelled event](/images/litellm-61229/session-messages.svg)
+
+## Root cause: a fixed allow list in each direction
+
+**Request side.** `map_openai_params` only maps the session keys listed in `get_supported_openai_params`, and quietly ignores the rest. The WebSocket bridge passes every session field through, so the drop happens only there. `setup_session_update_rejection` did not reject the key either, which is why the client got a clean acknowledgement.
+
+**Response side.** `transform_realtime_response` walks the top-level keys of each Gemini frame and skips any key not in `_KNOWN_GEMINI_TOP_LEVEL_KEYS`, which is built from `MAP_GEMINI_FIELD_TO_OPENAI_EVENT`. `goAway` and `toolCallCancellation` are not in it, so those frames reach the "no events" early return and produce an empty list.
+
+The setup type, `BidiGenerateContentSetup`, already declared a `contextWindowCompression` field. Nothing filled it.
+
+## Constraints: why the obvious fixes were wrong
+
+- **Appending the new events to the frame's event list breaks the bridge.** `update_current_delta_chunks` and `update_current_item_chunks` replace the tracked chunks with whatever the current frame produced. A frame that held only a `goAway` would wipe the item in progress, and the next bare `turnComplete` would emit a spurious empty `response.done`.
+- **Adding the keys to `_KNOWN_GEMINI_TOP_LEVEL_KEYS` raises.** `map_openai_event` raises on a known key that has no OpenAI mapping.
+- **Usage can ride along.** These messages are one-of with the other server message types, but `usageMetadata` can sit beside them, and those tokens still have to be billed on the next `response.done`.
+- **Google sends token counts as strings.** Its JSON encodes int64 values as digit strings, so an int-only check would reject Google's own documented format.
+- **Default-on compression changes meaning.** A sliding window drops old turns, and turning it on for every session would make LiteLLM behave differently from calling Google directly. I also could not check it without paid Live sessions.
+- **Older clients reject unknown events.** Pipecat before 1.14.0 raises on server event types it does not know. That is fixed upstream in 1.14.0, but it means always-on events can stop an older client's receive task.
+
+## Design: opt in, validate, and keep the bridge state alone
+
+Three options went through a design review before any code:
+
+- **Opt-in, validated session key and LiteLLM-named events (chosen).** `context_window_compression` on the session, also accepted as `contextWindowCompression` because that is what the issue's client sends. Inner keys take either spelling. The value is forwarded in Google's shape, and a malformed one gets the same `invalid_value` rejection path the existing `translation_config` setting uses, unless `drop_params` is set. The two server messages become new events built from the raw frame and added only at the return sites, outside the list the chunk tracking reads.
+- **Raw passthrough.** Forward the client's value untouched and wrap Google's frames in a generic event. Rejected: it leaks Google's wire format to clients, and a malformed value would only fail with a 1007 close after the client had already been told the session was fine.
+- **Compression on by default, plus a deployment setting and state pruning on cancellation.** Rejected: it silently changes context behavior, needs two separate config paths for Gemini and Vertex, is over 200 lines, and could not be checked without live calls.
+
+The review asked for four changes, all adopted: accept digit-string token counts, add a test that the new events leave response state alone, prefix the event names with `litellm.`, and scope the PR's claims (no claim that Vertex cancellation ids match, no claim of sessions past one connection, no claim of live proof). I picked the `litellm.` prefix over `session.go_away` and `response.function_call.cancelled` because OpenAI keeps adding events to those namespaces, and `response.*` events carry a response id this one cannot supply.
+
+## The fix: one setup field, one rejection, two events
+
+The request side adds `_context_window_compression_setup(session_params)` to the setup that `map_openai_params` builds, and a `_compression_rejection` step to the existing rejection chain:
+
+```python
+return (
+    self._avatar_rejection(session)
+    or self._translation_rejection(session)
+    or self._compression_rejection(session)
+    or self._modality_rejection(model, session)
+    ...
+)
+```
+
+A token count is a positive int (not a bool) or a string of ASCII digits that is not all zeros. Google's range limits are left to Google.
+
+On the response side, `_session_notices` reads `goAway` and `toolCallCancellation` from the frame at the top of `transform_realtime_response`, and both return sites append them after the frame's normal events:
+
+```python
+"response": [*returned_message, *session_notices],
+```
+
+So the chunk tracking never sees them and a held `response.done` still goes out first. `timeLeft` is parsed from Google's duration string, so `"50s"` becomes `50000`, and anything malformed becomes `null`. Cancellation yields one event per id, in Google's order, with the id unchanged. After the change the same repro prints:
+
+```text
+{'goAway': {'timeLeft': '50s'}} -> client events: [{'type': 'litellm.session.go_away', 'event_id': '...', 'time_left_ms': 50000}]
+{'toolCallCancellation': {'ids': ['call_1']}} -> client events: [{'type': 'litellm.function_call.cancelled', 'event_id': '...', 'call_id': 'call_1'}]
+setup fields sent to Gemini: ['contextWindowCompression', 'generationConfig', 'inputAudioTranscription', 'model', 'systemInstruction']
+```
+
+The two event types are `TypedDict`s in `litellm/types/llms/openai.py`, added to the `OpenAIRealtimeEvents` union next to LiteLLM's existing `response.output_video.delta` extension. The PR is 457 additions and 3 deletions, 169 of them in product code and the rest tests plus a note in the realtime e2e coverage matrix.
+
+Three rounds of independent code review followed. The first found that `int()` on a token string over 4,300 digits raised Python's integer string conversion limit, and that `round()` on a huge `timeLeft` raised `OverflowError`. Both are now checked without converting (`lstrip("0")` and a `math.isfinite` guard). The second found that `\d` also matches non-ASCII digits such as a fullwidth 5, so the pattern is now `[0-9]+`, and that values like `"25600 tokens"` and the sliding window key order were not pinned by a test. The third round approved.
+
+## Verification: red first, then break it on purpose
+
+The tests were written before the fix. Run against the base commit with the branch's tests, they give 41 failed and 8 passed, and the 8 are guard cases, such as a missing key staying out of the setup.
+
+| Case | Before | After |
+| --- | --- | --- |
+| `{}`, the issue's camelCase shape, int and digit-string token counts | Dropped | Forwarded as given |
+| Both spellings sent | Dropped | Snake case wins |
+| `"on"`, unknown keys, `true`, `0`, `"many"`, a list for the window | Accepted silently | `invalid_value` with the key's path |
+| Malformed value with `drop_params` | Dropped | Only the well-formed parts forwarded |
+| `goAway` with `"50s"`, `"1.5s"`, `"soon"`, no `timeLeft` | No event | 50000, 1500, null, null |
+| `toolCallCancellation` with two ids | No event | Two events, in order |
+| Tool call, then `goAway` or cancellation, then bare `turnComplete` | No notice sent | Notices only, no extra `response.done` |
+| `usageMetadata` beside a `goAway` | No notice sent | Billed on the next `response.done` |
+| Vertex `session.update` with compression | Dropped | In the Vertex setup |
+
+I also broke the fix by hand to check the tests. Appending the notices into the frame's own event list failed 3 tests, and letting the camelCase spelling win failed 1. Each review round's surviving mutants, 6 after the first round and 6 after the second, were rerun after the new tests and all were killed.
+
+What ran locally:
+
+- **Targeted and suite tests.** The Gemini and Vertex realtime unit tests, `test_realtime_streaming.py` and `tests/unit/realtime_api`: 988 passed after rebasing onto upstream main.
+- **`make check-light`.** Passed against upstream main.
+- **The issue's repro script**, before and after, with the output above.
+
+What did not run: this was **not tested against the live Gemini API or Vertex AI**. The repro and the unit tests use frames shaped from Google's documentation, so neither shows that Google sends exactly these shapes or accepts the setup. The project requires live before and after proof for provider translation changes, so the PR is a draft and lists the live cases still needed: compression in `session.update` followed by an audio turn with no 1007 close, a malformed value getting `invalid_value`, `goAway` by holding a connection to Google's limit, and `toolCallCancellation` by interrupting a tool call by voice. The full unit suites are left to upstream CI.
+
+## Open questions I wrote into the PR
+
+- Pipecat before 1.14.0 can stop on the new event types. I asked the maintainers whether to keep the events always on, make them opt-in, or mark the change as breaking.
+- On Vertex a tool call can arrive without an id, so LiteLLM generates one and Google's cancellation id may not match it.
+- A session still ends with its connection, since session resumption is not supported yet.
+- A bare `{}` is forwarded as is, and I have not checked how Google treats it.
+- There is no deployment-level or default-on compression yet.
+
+Separate bug, out of scope: an `inputTranscription` frame between a tool call and a trailing `turnComplete` already produces a spurious empty `response.done` on main.
+
+## Core concepts this exercised
+
+- **A translation layer should fail loudly on what it drops.** The real bug was not the missing field but the clean acknowledgement. The fix both forwards the setting and rejects a malformed one with the same error path an existing setting uses.
+- **Know what state a stream bridge keeps per frame.** The obvious one-line append would have reset in-progress chunk tracking and emitted a spurious empty `response.done`. Adding the events at the return sites, and testing the frame sequence that would break, kept the bridge's state untouched.
+- **Validate against the provider's real format.** Google sends token counts as int64 strings, so the check accepts digit strings, and two rounds of review tightened that to ASCII digits and inputs too large for `int()`.
+- **Name extension events so they cannot collide.** A `litellm.` prefix keeps the new events out of namespaces OpenAI keeps extending, and leaves out a response id the event could not honestly carry.
+- **Say what was not proven.** Unit tests on documented frame shapes are not a live run, so the PR stays a draft and lists the exact live cases still needed.

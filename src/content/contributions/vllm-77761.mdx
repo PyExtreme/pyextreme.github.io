@@ -1,0 +1,142 @@
+---
+title: "Marking reasoning items completed or incomplete in vLLM's non-streaming Responses API"
+description: "A fix so non-streaming /v1/responses marks reasoning items completed or incomplete from the finish reason, like streaming and the Rust frontend already do, in both the generic and Harmony output paths."
+lede: "When max_output_tokens cut a model off mid-thought, vLLM's non-streaming Responses API said the response was incomplete but left every reasoning item with status null, so nothing showed which item was cut. Streaming the same request got it right. The fix is three source lines, but it had to keep reasoning that comes before an answer marked completed and leave replay unchanged for finished reasoning."
+project: "vLLM"
+repository: "vllm-project/vllm"
+repositoryUrl: "https://github.com/vllm-project/vllm"
+issueNumber: "#77761"
+contributionType: "Bug fix"
+technicalArea: "LLM inference / OpenAI-compatible Responses API"
+status: "PR Open"
+prMerged: false
+date: "2026-12-25"
+complexity: "Simple"
+impact: 9
+issueUrl: "https://github.com/vllm-project/vllm/issues/77761"
+prUrl: "https://github.com/vllm-project/vllm/pull/77762"
+stack:
+  - "Python"
+  - "vLLM"
+  - "pytest"
+shortSummary: "Found and fixed vLLM's non-streaming Responses API returning reasoning items with status null even when max_output_tokens cut them, by deriving the status from finish_reason in the generic and Harmony paths so it matches streaming and the Rust frontend."
+concepts:
+  - "OpenAI Responses API"
+  - "Streaming vs non-streaming parity"
+  - "Reasoning models"
+  - "API contract consistency"
+  - "Test-first development"
+---
+
+## Context: one response, two ways to read it
+
+vLLM serves an OpenAI-compatible `/v1/responses` endpoint. A response holds a list of output items: a `reasoning` item for the model's thinking, then a `message` for the answer or a `function_call` for a tool call. Each item has a `status`. When `max_output_tokens` stops the model early, the whole response is `incomplete` with `incomplete_details.reason = "max_output_tokens"`, and the item that got cut should say `incomplete` too.
+
+A client can get the same response streamed, event by event, or as one JSON body. There are also two server frontends, Python and Rust. All four combinations should agree on item status. I found one that didn't and filed [issue #77761](https://github.com/vllm-project/vllm/issues/77761).
+
+## Symptom: a cut response with no cut item
+
+Non-streaming `/v1/responses` always returned reasoning items with `status: null`. If the model ran out of tokens while still thinking, the response said `incomplete`, but no item in it was marked as the one cut. Streaming the same request marked the reasoning item `incomplete`, or `completed` after a normal stop. The Rust frontend did the same.
+
+The repro needs no GPU. It calls the function that builds the non-streaming output on `main`:
+
+```python
+from vllm.entrypoints.openai.responses.utils import build_response_output_items
+
+cut = build_response_output_items(
+    reasoning="Let me think", content=None, tool_calls=[], finish_reason="length"
+)
+done = build_response_output_items(
+    reasoning="ok", content="4", tool_calls=[], finish_reason="stop"
+)
+print("cut by length:", [(i.type, i.status) for i in cut])
+print("normal stop:  ", [(i.type, i.status) for i in done])
+```
+
+```text
+cut by length: [('reasoning', None)]
+normal stop:   [('reasoning', None), ('message', 'completed')]
+```
+
+It matters beyond the label. When a client sends a previous response back as input, `should_continue_final_message` continues a reasoning item only if it is marked `incomplete`. So a cut reasoning item from a streamed response could be continued, and the same item from a non-streaming response could not.
+
+![Table of the reasoning item's status for three cases. On main, non-streaming gives null for reasoning cut by the token limit, reasoning followed by an answer, and reasoning followed by a tool call. Streaming gives incomplete, completed and completed. With the fix, non-streaming matches streaming.](/images/vllm-77761/reasoning-status.svg)
+
+## Root cause: two hard-coded `None`s
+
+Non-streaming output is built in two places, and both set the reasoning status to a constant:
+
+- **Generic path.** `build_response_output_items` in `vllm/entrypoints/openai/responses/utils.py` creates the `ResponseReasoningItem` with `status=None`. Its own docstring says the last item's status follows `finish_reason`. An earlier fix, #59324, made that true for message and function_call items and left reasoning out.
+- **Harmony path.** Harmony is a channel-based message format where reasoning arrives on the `analysis` channel or as text for a built-in tool. `_parse_reasoning` in `responses/harmony.py` also hard-coded `status=None`. Its sibling parsers, `_parse_function_call` and `_parse_mcp_call`, already took an `incomplete` flag and used it.
+
+The streaming side was never affected. `emit_simple_reasoning_done` sets `completed` or `incomplete`, and the Rust frontend's `mark_incomplete` already covers reasoning items.
+
+## Constraints: only the last item can be cut
+
+The obvious fix, giving reasoning the same status as the response, would be wrong. A generation can only be cut at its end. If the model finished thinking and then ran out of tokens halfway through its answer, the reasoning item is complete and only the message is `incomplete`. Marking both would tell the client the reasoning was cut when it wasn't.
+
+The change also had to leave replay alone for reasoning that finished normally. Those items go from `null` to `completed`, and `should_continue_final_message` treats `null` and `completed` the same way, so nothing that used to finish starts getting continued.
+
+## The fix
+
+In the generic path, reasoning now uses the rule the message item already uses: it takes the finish-reason status only when nothing comes after it.
+
+```diff
+                 content=[
+                     ResponseReasoningTextContent(text=reasoning, type="reasoning_text")
+                 ],
+-                status=None,
++                status="completed" if content or tool_calls else last_item_status,
+             )
+```
+
+In Harmony, `_parse_reasoning` takes the same `incomplete` flag its sibling parsers take, and both call sites (the `analysis` channel and built-in tool recipients) pass it through:
+
+```diff
+-def _parse_reasoning(message: Message) -> list[ResponseOutputItem]:
++def _parse_reasoning(
++    message: Message, incomplete: bool = False
++) -> list[ResponseOutputItem]:
+ ...
+-            status=None,
++            status="incomplete" if incomplete else "completed",
+```
+
+The PR is one commit across 6 files, +33 / -8. The source change is 3 net lines in `utils.py` and `harmony.py`. The rest is tests.
+
+## Verification
+
+I wrote the tests first and ran them against `main` before touching the source:
+
+| Test | What it checks | Where it ran |
+| --- | --- | --- |
+| `test_reasoning_only_status_follows_finish_reason` (new, 2 cases) | Reasoning with nothing after it is `incomplete` on `length` and `completed` on `stop` | CPU, local |
+| `test_length_keeps_reasoning_before_cut_message_completed` (new) | With a message cut by `length`, reasoning stays `completed` and the message is `incomplete` | CPU, local |
+| `test_analysis_channel_creates_reasoning` (now parametrized over `incomplete`) | Harmony `analysis` reasoning carries the right status | CPU, local |
+| Harmony built-in recipient test (now parametrized over `incomplete`) | Built-in tool reasoning carries the right status. The old version pinned `status is None` | CPU, local |
+| `test_max_tokens` in `test_simple.py` and `test_harmony.py` | A real cut response ends with an `incomplete` item | GPU, upstream CI only |
+
+The targeted unit tests on the base commit, with the source reverted:
+
+```text
+$ VLLM_TARGET_DEVICE=cpu python -m pytest tests/entrypoints/unit_tests/openai/responses/test_responses_utils.py::TestBuildResponseOutputItemsStatus tests/entrypoints/unit_tests/openai/responses/test_harmony_utils.py -q
+E       AssertionError: assert None == 'incomplete'
+E       AssertionError: assert None == 'completed'
+29 failed, 66 passed, 15 warnings in 13.17s
+```
+
+With the fix, the same command gives `95 passed`, and the full Responses and parser unit test directories give `535 passed, 1 xfailed`.
+
+I also ran the real `OpenAIServingResponses` full and streaming generators against a fake engine, with the Qwen3-0.6B tokenizer and the `qwen3` and `hermes` parsers. Non-streaming now matches streaming for all three cases in the diagram above.
+
+What I did not run: the end-to-end `test_max_tokens` tests need a GPU, so they run in vLLM's Responses API CI steps for both frontends. The Rust frontend is unchanged and already marks reasoning this way. Pre-commit passed except the `ty` type checker, which reports macOS-only diagnostics in files this change doesn't touch.
+
+One side finding stays out of scope: Harmony streaming sends `completed` in every per-item done event for every item type. This PR only fixes the final payload, which is rebuilt through `harmony_to_response_output`.
+
+## Core concepts this exercised
+
+- **Check every path that builds the same object.** Streaming, non-streaming and the Rust frontend each build output items. A bug that shows up in only one of them is a parity bug, and the other paths tell you what the right answer is.
+- **Follow a fix to its edges.** #59324 fixed status for messages and function calls. Reasoning was the case it left out, and the function's own docstring already promised the behaviour.
+- **Reuse the rule the code already has.** Reasoning now uses the message item's "only the last item can be cut" rule, and Harmony reuses the `incomplete` flag its sibling parsers already take, so there is no new concept to review.
+- **Check what downstream code does with the value.** Moving finished reasoning from `null` to `completed` was safe only because `should_continue_final_message` treats them the same.
+- **Tests that fail first.** The new and updated unit tests failed on `main` with `None` where a status was expected, and pass with the fix.

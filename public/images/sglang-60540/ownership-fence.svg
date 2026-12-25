@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 330" width="760" height="330" role="img" aria-labelledby="t d" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title id="t">A replaced controller's delayed writes, before and after ownership fencing</title>
+<desc id="d">Before: a supervisor has handed the listener from controller A to controller B, but the listener has no owner check, so A's late Abort for rid r cancels B's request r. After: the supervisor's TransferOwnership moved the listener to epoch 2. A still holds the epoch 1 grant, so its Generate and Abort are refused with FAILED_PRECONDITION before anything is submitted or cancelled, and B's request r keeps running.</desc>
+<style>.bg{fill:#fcfcfb}.ink{fill:#0b0b0b}.ink2{fill:#52514e}.box{fill:#f3f2ef;stroke:#d6d5d0}.bad{fill:#fbe9e5;stroke:#d0452b}.good{fill:#e6effa;stroke:#2a78d6}.badt{fill:#b3361f}.goodt{fill:#1f5fae}.mono{font-family:ui-monospace, SFMono-Regular, Menlo, monospace}.line{stroke:#9b9a95;fill:none}.arrow{fill:#9b9a95}@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.ink{fill:#ffffff}.ink2{fill:#c3c2b7}.box{fill:#24241f;stroke:#3d3d38}.bad{fill:#3a201b;stroke:#ef6a4f}.good{fill:#1b2a3d;stroke:#3987e5}.badt{fill:#ef8a73}.goodt{fill:#79acef}.line{stroke:#6f6e69}.arrow{fill:#6f6e69}}</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 0 L8 4 L0 8 z"/></marker></defs>
+<rect class="bg" x="0" y="0" width="760" height="330" rx="8"/>
+<text class="ink" x="40" y="34" font-size="17" font-weight="600">A replaced controller can no longer touch the listener</text>
+<text class="ink2" x="40" y="54" font-size="12.5">The supervisor hands one Decode listener from controller A to B; A's writes arrive late</text>
+
+<text class="ink" x="40" y="114" font-size="14" font-weight="600">Before</text>
+<text class="ink2" x="40" y="132" font-size="12">no owner on</text>
+<text class="ink2" x="40" y="148" font-size="12">the listener</text>
+<rect class="bad" x="160" y="88" width="150" height="62" rx="6" stroke-width="1.5"/>
+<text class="badt" x="235" y="114" font-size="13" font-weight="600" text-anchor="middle">Controller A</text>
+<text class="badt mono" x="235" y="133" font-size="11" text-anchor="middle">late Abort("r")</text>
+<line class="line" x1="310" x2="363" y1="119" y2="119" marker-end="url(#a)"/>
+<rect class="box" x="365" y="88" width="150" height="62" rx="6"/>
+<text class="ink" x="440" y="114" font-size="13" font-weight="600" text-anchor="middle">gRPC listener</text>
+<text class="ink2 mono" x="440" y="133" font-size="11" text-anchor="middle">accepts anyone</text>
+<line class="line" x1="515" x2="568" y1="119" y2="119" marker-end="url(#a)"/>
+<rect class="bad" x="570" y="88" width="150" height="62" rx="6" stroke-width="1.5"/>
+<text class="badt" x="645" y="114" font-size="13" font-weight="600" text-anchor="middle">B's request r</text>
+<text class="badt mono" x="645" y="133" font-size="11" text-anchor="middle">cancelled</text>
+
+<line class="line" x1="40" x2="720" y1="186" y2="186" stroke-width="1"/>
+
+<text class="ink" x="40" y="246" font-size="14" font-weight="600">After</text>
+<text class="ink2 mono" x="40" y="264" font-size="11">Transfer</text>
+<text class="ink2 mono" x="40" y="280" font-size="11">Ownership</text>
+<rect class="box" x="160" y="220" width="150" height="62" rx="6"/>
+<text class="ink" x="235" y="246" font-size="13" font-weight="600" text-anchor="middle">Controller A</text>
+<text class="ink2 mono" x="235" y="265" font-size="11" text-anchor="middle">grant, epoch 1</text>
+<line class="line" x1="310" x2="363" y1="251" y2="251" marker-end="url(#a)"/>
+<rect class="good" x="365" y="220" width="150" height="62" rx="6" stroke-width="1.5"/>
+<text class="goodt" x="440" y="246" font-size="13" font-weight="600" text-anchor="middle">Ownership fence</text>
+<text class="goodt mono" x="440" y="265" font-size="11" text-anchor="middle">current: epoch 2</text>
+<line class="line" x1="515" x2="568" y1="251" y2="251" marker-end="url(#a)"/>
+<rect class="good" x="570" y="220" width="150" height="62" rx="6" stroke-width="1.5"/>
+<text class="goodt" x="645" y="246" font-size="13" font-weight="600" text-anchor="middle">B's request r</text>
+<text class="goodt mono" x="645" y="265" font-size="11" text-anchor="middle">keeps running</text>
+<text class="badt mono" x="160" y="306" font-size="11">A: FAILED_PRECONDITION, nothing submitted or cancelled</text>
+</svg>

@@ -18,7 +18,6 @@ const { Content, headings } = await render(contribution);
 const words = (contribution.body ?? '').split(/\s+/).filter(Boolean).length;
 const minutes = Math.max(1, Math.round(words / 220));
 const status = data.prMerged ? 'Merged' : data.status;
-const date = new Date(`${data.date}T00:00:00`).toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
 ---
 
 <BaseLayout title={data.title} description={data.description} type="article">
@@ -33,8 +32,8 @@ const date = new Date(`${data.date}T00:00:00`).toLocaleDateString('en-US', { yea
 					<dd><StatusPill status={status} /></dd>
 				</div>
 				<div>
-					<dt>Date</dt>
-					<dd><time datetime={data.date}>{date}</time> · {minutes} min read</dd>
+					<dt>Read time</dt>
+					<dd>{minutes} min read</dd>
 				</div>
 				<div>
 					<dt>Area</dt>

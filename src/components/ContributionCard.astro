@@ -10,14 +10,13 @@ const { contribution } = Astro.props;
 const d = contribution.data;
 const status = d.prMerged ? 'Merged' : d.status;
 const href = `/open-source/${contribution.id}/`;
-const date = new Date(`${d.date}T00:00:00`).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
 ---
 
 <article class="contribution" data-date={d.date} data-complexity={d.complexity} data-status={status}>
 	<div class="contribution-main">
 		<p class="contribution-repo">
 			<a href={d.repositoryUrl} target="_blank" rel="noopener noreferrer">{d.repository}</a>
-			<span class="contribution-ref">· {d.issueNumber} · <time datetime={d.date}>{date}</time></span>
+			<span class="contribution-ref">· {d.issueNumber}</span>
 		</p>
 		<h3 class="contribution-title"><a href={href} set:html={keepIdentifiers(d.title)} /></h3>
 		<p class="contribution-summary">{d.shortSummary}</p>

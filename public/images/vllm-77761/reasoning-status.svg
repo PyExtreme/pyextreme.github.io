@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 340" width="760" height="340" role="img" aria-labelledby="t d" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title id="t">Reasoning item status in vLLM's Responses API, before and after the fix</title>
+<desc id="d">Three cases: reasoning cut by max_output_tokens, reasoning followed by an answer, and reasoning followed by a tool call. On main, the non-streaming response gives the reasoning item status null in all three, while streaming gives incomplete, completed and completed. With the fix, the non-streaming response matches streaming: incomplete, completed and completed.</desc>
+<style>.bg{fill:#fcfcfb}.ink{fill:#0b0b0b}.ink2{fill:#52514e}.box{fill:#f3f2ef;stroke:#d6d5d0}.bad{fill:#fbe9e5;stroke:#d0452b}.good{fill:#e6effa;stroke:#2a78d6}.badt{fill:#b3361f}.goodt{fill:#1f5fae}.mono{font-family:ui-monospace, SFMono-Regular, Menlo, monospace}.line{stroke:#9b9a95;fill:none}.arrow{fill:#9b9a95}@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.ink{fill:#ffffff}.ink2{fill:#c3c2b7}.box{fill:#24241f;stroke:#3d3d38}.bad{fill:#3a201b;stroke:#ef6a4f}.good{fill:#1b2a3d;stroke:#3987e5}.badt{fill:#ef8a73}.goodt{fill:#79acef}.line{stroke:#6f6e69}.arrow{fill:#6f6e69}}</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 0 L8 4 L0 8 z"/></marker></defs>
+<rect class="bg" x="0" y="0" width="760" height="340" rx="8"/>
+<text class="ink" x="40" y="34" font-size="17" font-weight="600">Non-streaming reasoning items now say how they ended</text>
+<text class="ink2" x="40" y="54" font-size="12.5">Status of the reasoning item in POST /v1/responses, same request each way</text>
+
+<text class="ink" x="365" y="88" font-size="12" font-weight="600" text-anchor="middle">main, non-stream</text>
+<text class="ink" x="515" y="88" font-size="12" font-weight="600" text-anchor="middle">main, stream</text>
+<text class="ink" x="665" y="88" font-size="12" font-weight="600" text-anchor="middle">fixed, non-stream</text>
+
+<text class="ink" x="40" y="122" font-size="13" font-weight="600">Reasoning cut by limit</text>
+<text class="ink2 mono" x="40" y="140" font-size="11.5">finish_reason=length</text>
+<rect class="bad" x="300" y="100" width="130" height="52" rx="6" stroke-width="1.5"/>
+<text class="badt" x="365" y="121" font-size="11" text-anchor="middle">reasoning</text>
+<text class="badt mono" x="365" y="140" font-size="12.5" font-weight="600" text-anchor="middle">null</text>
+<rect class="box" x="450" y="100" width="130" height="52" rx="6"/>
+<text class="ink2" x="515" y="121" font-size="11" text-anchor="middle">reasoning</text>
+<text class="ink mono" x="515" y="140" font-size="12.5" text-anchor="middle">incomplete</text>
+<rect class="good" x="600" y="100" width="130" height="52" rx="6" stroke-width="1.5"/>
+<text class="goodt" x="665" y="121" font-size="11" text-anchor="middle">reasoning</text>
+<text class="goodt mono" x="665" y="140" font-size="12.5" font-weight="600" text-anchor="middle">incomplete</text>
+
+<text class="ink" x="40" y="190" font-size="13" font-weight="600">Reasoning + answer</text>
+<text class="ink2 mono" x="40" y="208" font-size="11.5">finish_reason=stop</text>
+<rect class="bad" x="300" y="168" width="130" height="52" rx="6" stroke-width="1.5"/>
+<text class="badt" x="365" y="189" font-size="11" text-anchor="middle">reasoning</text>
+<text class="badt mono" x="365" y="208" font-size="12.5" font-weight="600" text-anchor="middle">null</text>
+<rect class="box" x="450" y="168" width="130" height="52" rx="6"/>
+<text class="ink2" x="515" y="189" font-size="11" text-anchor="middle">reasoning</text>
+<text class="ink mono" x="515" y="208" font-size="12.5" text-anchor="middle">completed</text>
+<rect class="good" x="600" y="168" width="130" height="52" rx="6" stroke-width="1.5"/>
+<text class="goodt" x="665" y="189" font-size="11" text-anchor="middle">reasoning</text>
+<text class="goodt mono" x="665" y="208" font-size="12.5" font-weight="600" text-anchor="middle">completed</text>
+
+<text class="ink" x="40" y="258" font-size="13" font-weight="600">Reasoning + tool call</text>
+<text class="ink2 mono" x="40" y="276" font-size="11.5">finish_reason=stop</text>
+<rect class="bad" x="300" y="236" width="130" height="52" rx="6" stroke-width="1.5"/>
+<text class="badt" x="365" y="257" font-size="11" text-anchor="middle">reasoning</text>
+<text class="badt mono" x="365" y="276" font-size="12.5" font-weight="600" text-anchor="middle">null</text>
+<rect class="box" x="450" y="236" width="130" height="52" rx="6"/>
+<text class="ink2" x="515" y="257" font-size="11" text-anchor="middle">reasoning</text>
+<text class="ink mono" x="515" y="276" font-size="12.5" text-anchor="middle">completed</text>
+<rect class="good" x="600" y="236" width="130" height="52" rx="6" stroke-width="1.5"/>
+<text class="goodt" x="665" y="257" font-size="11" text-anchor="middle">reasoning</text>
+<text class="goodt mono" x="665" y="276" font-size="12.5" font-weight="600" text-anchor="middle">completed</text>
+
+<line class="line" x1="40" x2="720" y1="302" y2="302" stroke-width="1"/>
+<text class="ink2" x="40" y="324" font-size="12">Only the last item can be cut. Reasoning followed by an answer or a tool call is always completed.</text>
+</svg>

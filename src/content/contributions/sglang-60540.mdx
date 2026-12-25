@@ -1,0 +1,139 @@
+---
+title: "Fencing SGLang's gRPC listener so a replaced controller can't act on it"
+description: "Built opt-in ownership fencing for SGLang's native api.v1 gRPC listener: a supervisor transfers ownership by epoch, only the current grant can submit or cancel work, and a transfer cancels the old owner's work that never started."
+lede: "When a supervisor hands an SGLang Decode engine from one controller to another, the old controller can still reach the listener, and its delayed Generate or Abort lands as if nothing changed. The RFC asked for a fence without breaking normal multi-client serving. The hard part was the race: a request from the old owner can pass the check, wait out a pause, and slip in after the handover, so the fence had to sit where requests register, not only at the gRPC edge."
+project: "SGLang"
+repository: "sgl-project/sglang"
+repositoryUrl: "https://github.com/sgl-project/sglang"
+issueNumber: "#60540"
+contributionType: "Reliability feature"
+technicalArea: "LLM inference serving / native gRPC listener ownership"
+status: "PR Open"
+prMerged: false
+date: "2026-12-25"
+complexity: "Hard"
+impact: 9
+issueUrl: "https://github.com/sgl-project/sglang/issues/60540"
+prUrl: "https://github.com/sgl-project/sglang/pull/61401"
+stack:
+  - "Rust"
+  - "Tokio"
+  - "gRPC"
+  - "Protocol Buffers"
+  - "Python"
+  - "SGLang"
+highlight: "Built opt-in ownership fencing for SGLang's native gRPC listener"
+shortSummary: "SGLang's native api.v1 gRPC listener accepts Generate and Abort from anyone who can reach it, so after a supervisor hands a Decode engine from controller A to B, A's delayed writes still land, and an Abort by rid can hit B's request when B reuses the rid. I added an opt-in TransferOwnership RPC that checks the expected instance_id, DP rank and epoch, bumps the epoch and mints a random grant. The fence lives in CoreHandle: request registration runs under the fence lock, and a transfer cancels everything the old owner registered that intake has not accepted yet, using the admission compare-and-swap the abort path already relies on. Rust tests ran in a Linux container on CPU (803 passing, 6 of the first 7 new tests failing against a stub, and four mutation runs that each break exactly one test). It is a draft PR stacked on another open PR, and the design questions are still open on the issue."
+concepts:
+  - "Putting the check where the race closes, not where the request enters"
+  - "One lock to order registration against takeover"
+  - "Opt-in by default, with startup refusals for unsafe setups"
+  - "Red-first tests and mutation runs in a Linux container"
+  - "Building on an unsettled RFC without pretending it is settled"
+---
+
+## Context: external controllers and the native listener
+
+[SGLang](https://github.com/sgl-project/sglang) is an LLM serving engine. Its newer native API, api.v1, is served by a Rust frontend in `rust/sglang-server`, with a gRPC listener per DP rank (`api_server/grpc/service.rs`). In disaggregated setups an external controller drives a Decode engine over that listener: it submits `Generate` calls and cancels them with `Abort`, by rid or with `abort_all`.
+
+[Issue #60540](https://github.com/sgl-project/sglang/issues/60540) is an RFC about what happens when that controller changes. A controller can lose its connection while the engine keeps running, a replacement takes over, and then the old one reconnects or a delayed command arrives. The RFC proposed an opt-in mode where a supervisor transfers ownership against an expected instance ID, DP rank and epoch, and the listener rejects stale owners before any side effect, while normal multi-client serving stays unchanged.
+
+## Symptom: nothing on the listener knows who owns it
+
+This is a feature RFC, so there was no crash to reproduce. The gap is in the code: the gRPC listener has no authentication at all (the `AdapterConfig` doc comment says it "intentionally excludes listener, authentication, TLS"), and `generate` and `abort` accept any caller. The engine's `instance_id` from an earlier change names the engine but grants nothing.
+
+So in the RFC's acceptance scenario (pause controller A, hand the engine to B, then deliver A's delayed writes), A's `Generate` still submits work and A's `Abort("r")` still cancels, including B's request when B happens to reuse rid `r`. The Resume and ACK parts of that scenario can't run on main yet, because those RPCs are still in open PRs.
+
+![Before: the supervisor has handed the listener from controller A to B, but the listener has no owner check, so A's late Abort for rid r cancels B's request r. After: TransferOwnership moved the listener to epoch 2, A still holds the epoch 1 grant, so its writes get FAILED_PRECONDITION before anything is submitted or cancelled, and B's request r keeps running.](/images/sglang-60540/ownership-fence.svg)
+
+## Root cause: an unowned listener with a race in the middle
+
+The obvious fix is an owner check at the top of each gRPC handler. That leaves a hole. A `Generate` goes through several steps before intake accepts it: it is counted, it may wait on a pause, it may prefetch media, and only then does `Generations::register` in `handlers/generate.rs` record it. A request from A can pass an entry check, sit behind a pause while the supervisor transfers to B, and then register and start under the old owner. The RFC also asks that queued commands be checked, not just new arrivals.
+
+## Constraints: an RFC with open questions and unmerged prerequisites
+
+My first recon verdict was not to start: the issue had open design questions, and the Resume, ACK and request-status work it builds on (#55421, #50042, #54033) were all still open PRs. I was asked to build the fencing core anyway, as an opt-in feature, with clear hooks for the parts that don't exist yet. That set the constraints:
+
+- **Who is the supervisor?** The gRPC listener had no auth model. Three open PRs used three different supervisor credentials. I stacked on #50785 (an admin Shutdown RPC that checks an admin bearer key) instead of inventing a fourth, and said so on the issue.
+- **The controller must not hold the supervisor's key.** #50785 admin-gates `Abort`. Under fencing that would hand controllers the key that transfers ownership, so `Abort` had to take the owner grant instead.
+- **Off means off.** With the opt-in disabled, nothing may change except a new RPC in the schema.
+- **HTTP has no grant.** Python's `--warmups` POSTs to the listener's own HTTP `/generate`, so fencing has to refuse that combination at startup.
+- **The crate is Linux only.** `sglang-server` uses Linux-only APIs and doesn't compile on macOS, so the Rust tests needed a Linux container.
+
+Before writing code I posted the plan on the issue and asked four questions: which credential to use, whether `Abort` should skip the admin check under fencing, whether HTTP generation should just fail, and whether a controller may still pause and update weights.
+
+## Design
+
+**Chosen: the fence lives in the core, checked at registration.** A new `OwnershipFence` (`handlers/ownership.rs`) holds the epoch and the current grant behind one mutex. `CoreHandle` carries the caller's grant. `generate`, `generate_batch` and `generate_pending` do a cheap check on entry, but the check that counts is the one around `Generations::register`, which runs under the fence lock. A transfer takes the same lock, checks instance, rank and epoch, bumps the epoch, mints a grant, and calls `cancel_unstarted()`, which ends every registered generation that intake has not accepted. Each of those is decided by the existing `RequestAdmission` compare-and-swap: either intake already accepted it and it keeps running, or it never starts. Lock order is fence, then the generations index.
+
+Rejected:
+- **A read-write lock in the gRPC service held across submission.** A takeover would stall behind a paused request or a slow media prefetch, queued commands would still be admitted under the old owner, and HTTP would need a hand-kept route list.
+- **A tower layer plus a separate ownership service.** Same stall and queue holes, a string-matched method list, and it breaks the pattern #50785 set.
+- **A supervisor-supplied controller ID instead of a minted grant.** An ID is not a secret, so it authenticates nothing.
+- **My own admin layer for management RPCs.** It would duplicate #50785 and need rework when that merges.
+- **Waiting for Resume and ACK to merge.** Instead, `owner_guard()` is the one hook they can call later.
+
+## The fix
+
+The wire side is a new `TransferOwnership` RPC in `ownership.proto`. The supervisor sends the expected `instance_id`, `dp_rank` and epoch with the admin bearer key. Exactly one transfer per epoch wins; a stale one gets `FAILED_PRECONDITION` with the current epoch in a `sglang-ownership-epoch` trailer. The reply carries the new epoch and a random grant, which the controller sends as `sglang-ownership-grant` metadata. Generate, Abort, the Ollama, Anthropic, Score and Responses RPCs check it first: a missing or repeated grant is `UNAUTHENTICATED`, a stale one is `FAILED_PRECONDITION`. Grants are compared in constant time, and a restarted engine starts over with a new instance ID, so old grants fail.
+
+The core of the transfer:
+
+```rust
+let mut owner = fence.0.lock().unwrap_or_else(PoisonError::into_inner);
+if owner.epoch != expected_epoch {
+    return Err(TransferError::StaleEpoch { current: owner.epoch });
+}
+owner.epoch += 1;
+let grant = format!("{}.{}", owner.epoch, uuid::Uuid::new_v4().simple());
+owner.grant = Some(grant.clone());
+self.inner.generations.cancel_unstarted();
+```
+
+And registration in `generate`, now under the same lock:
+
+```rust
+let generation = {
+    let _owner = self.owner_guard()?;
+    self.inner
+        .generations
+        .register(request.rid.clone(), self.inner.abort_tx.clone())
+};
+```
+
+The opt-in is `SGLANG_ENABLE_NATIVE_OWNERSHIP_FENCING`, which Python turns into a typed `ServerArgs.ownership_fencing` so the Rust side never reads the environment. Launch refuses it without `--grpc-port`, without `--admin-api-key`, or with `--warmups`. With the opt-in off, the only extra work is one `Arc` clone per gRPC generation call. My commit is 990 lines added across 24 files, about 560 of them in the new fence module and its tests.
+
+What it does not cover yet, all listed in the PR: sessions and KvEvents are not fenced; HTTP generation is simply refused (412 on unary `/generate`, an error frame on streaming, 500 on the OpenAI routes); a grant that goes stale while a request waits on a pause is reported as `INTERNAL` or `UNKNOWN` by the Anthropic, Responses and Score adapters' own error mappers, which I left alone to keep default behavior identical; and fencing is per listener, so it doesn't work through sgl-router.
+
+## Verification
+
+I wrote the tests against a stub that had the RPC but no fence. Of the first seven new Rust tests, six failed on their assertions and one passed, which was expected: it checks that nothing changes with the opt-in off. With the fence they all passed. The tests cover:
+
+| Test | What it proves |
+|---|---|
+| `without_the_opt_in_grants_are_ignored_and_transfer_is_unimplemented` | Default behavior is unchanged |
+| `transfer_requires_the_admin_key_this_listener_and_the_current_epoch` | Wrong key, instance, rank or epoch changes nothing |
+| `a_replaced_owner_cannot_submit_or_cancel_and_its_admitted_work_survives` | A's Generate, Abort and adapter calls are refused with nothing pushed; B's Abort on a reused rid works |
+| `a_transfer_cancels_the_old_owners_unstarted_generations` | A's registered but unaccepted request never starts and ends with code 499 |
+| `grants_do_not_carry_over_to_a_restarted_engine` | A new engine at the same epoch rejects the old grant |
+| `a_generation_held_by_a_pause_across_a_transfer_is_refused` | The race: a paused request (single and batch) is refused at registration |
+| `a_held_generation_without_the_grant_is_refused_when_claimed` | HTTP's pre-registered hold can't bypass the fence |
+
+An independent code review found three real problems in my first version. An existing Python test built `ServerArgs` with every keyword and would have failed with a `TypeError` once the new field existed. My docs claimed HTTP answers 412 everywhere, but the OpenAI routes map it to 500 and streaming `/generate` returns 200 with an error frame. And the docs overstated which status codes the race window produces. I fixed all three, added the pause, held-request and repeated-grant tests from that review, and a second review round approved.
+
+Then I removed each guard one at a time: registration in `generate`, registration in `generate_batch`, the check in `generate_pending`, and the sweep in the transfer. Each removal made exactly one test fail.
+
+What ran, and where:
+- **Linux container on my Mac (Rust 1.92, CPU only):** `cargo test -p sglang-server --lib`, 803 passed, 0 failed, 3 ignored. `cargo test -p sglang-bench --test grpc` passed. `cargo clippy -p sglang-server -p sglang-bench --all-targets -- -D warnings` flagged one error, in `utils/runtime.rs`, which is already on main.
+- **macOS:** `cargo fmt --check`, `cargo gen-api --locked` freshness, `cargo test -p sglang-api-types`, pre-commit on the Python, docs and proto files, and the server-args tests (16 passed). The new Python test failed without the startup check and passes with it.
+- **Not run:** the sgl-router build (a separate workspace), a real network transport (the Rust tests call the service in-process), and any GPU run or live engine handover.
+
+The PR is open as a draft. It is stacked on #50785, so its first commit is a squash of that PR and drops out when it merges. Main has since moved and #50785 now conflicts with it, so a rebase waits on that PR. The four design questions on the issue are still unanswered.
+
+## Core concepts this exercised
+
+- **Putting the check where the race closes, not where the request enters.** An entry check alone lets a paused request slip in after a handover. Checking at registration, under the lock the transfer also takes, is what makes the guarantee hold.
+- **One lock to order registration against takeover.** With a single fence mutex and a fixed lock order, every request the old owner registered is either already accepted or cancelled by the transfer, and the existing admission compare-and-swap decides which.
+- **Opt-in by default, with startup refusals for unsafe setups.** Off means no behavior change. On, launch refuses combinations that would quietly bypass the fence, such as HTTP warmups.
+- **Red-first tests and mutation runs in a Linux container.** The crate doesn't build on macOS, so I ran the suite in Linux, showed the tests failing on a stub first, and removed each guard to prove a test catches it.
+- **Building on an unsettled RFC without pretending it is settled.** I stacked on an existing credential model instead of adding a fourth, asked the open questions on the issue first, and listed every gap in the draft PR.

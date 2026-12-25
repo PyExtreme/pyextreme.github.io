@@ -1,30 +1,32 @@
 ---
-title: "Reporting context compression that breaks the prompt cache in vLLM Semantic Router"
-description: "A bug report with a Go reproduction showing that vLLM Semantic Router's context compression rewrites an old tool output on every call once a session outgrows the model window, so the provider's prompt cache misses and input cost goes up about 3x while the Router reports a saving."
-lede: "vLLM Semantic Router can shrink long tool outputs before a request goes to the model, and its shipped default looked safe in my first tests. Once a session outgrew the context window, though, the same old tool output came out different on every call. That breaks the prompt prefix the provider caches, so the session sent about the same number of tokens and paid about three times as much for input, while the Router's own metric counted a saving."
+title: "Keeping compressed tool outputs stable for the prompt cache in vLLM Semantic Router"
+description: "A one-line fix to vLLM Semantic Router's context compression. Once a session outgrew the model window, an old tool output changed on every call, so the provider's prompt cache missed. In a 3-seed reproduction, the fix brings the shipped default at an 80k window from 64-67% prefix reuse and 385-407k estimated input cost back to 94% and 135k."
+lede: "vLLM Semantic Router can shrink long tool outputs before a request goes to the model. Once a session outgrew the context window, the same old tool output came out different on every call, so the provider's prompt cache missed and the estimated input cost went up about 3x while the Router counted a saving. The hard part was keeping every request inside the window without adding per-session state, and the fix turned out to be one condition in the budget allocator."
 project: "vLLM Semantic Router"
 repository: "vllm-project/semantic-router"
 repositoryUrl: "https://github.com/vllm-project/semantic-router"
 issueNumber: "#9901"
-contributionType: "Bug report with reproduction"
+contributionType: "Bug fix"
 technicalArea: "LLM request routing / Context compression"
-status: "Reproduced"
+status: "PR Open"
 prMerged: false
-date: "2026-12-24"
+date: "2026-12-25"
 complexity: "Medium"
-impact: 9
+impact: 11
 issueUrl: "https://github.com/vllm-project/semantic-router/issues/9901"
+prUrl: "https://github.com/vllm-project/semantic-router/pull/10038"
 stack:
   - "Go"
   - "Envoy ExtProc"
   - "Prompt caching"
-shortSummary: "Reported that context compression in vLLM Semantic Router rewrites an old tool output on every call once a session passes the model window, because allocateGlobalBudget gives the last block it shrinks a target of OriginalTokens - needed and needed grows each call. A Go repro on main over 3 seeds showed the shipped default at an 80k window reusing 64-67% of the prefix instead of 94% and costing 385-407k against 135k when the history fits, for about 2% more tokens. The saving metric prices saved tokens at the full prompt rate, so it reports a saving while the input bill rises."
+highlight: "A one-condition fix keeps vLLM Semantic Router's compressed tool outputs byte for byte stable, cutting a long session's estimated input cost about 3x"
+shortSummary: "Fixed context compression in vLLM Semantic Router so a compressed tool output stays byte for byte the same on later calls once a session outgrows the model window. allocateGlobalBudget gave the last block it shrank a target of OriginalTokens - needed, and needed grows on every call. Now only the current user turn keeps that partial target. In a 3-seed reproduction, the shipped default at an 80k window went from 64-67% prefix reuse and 385-407k estimated input cost to 94% and 135k, the same as when the history fits."
 concepts:
   - "Prefix stability and prompt caching"
   - "Incremental budgets that drift"
+  - "Putting flexibility where it is cheap"
   - "Measuring cost, not just tokens"
-  - "Finding the trigger a default hides"
-  - "Scoping a report to what was measured"
+  - "A narrow fix before new state"
 ---
 
 ## Context: compression in front of a cached prefix
@@ -33,7 +35,7 @@ concepts:
 
 Agent sessions are where this matters. A coding agent calls tools in a loop and resends the whole conversation on every call. Providers make that affordable with prompt caching: if the start of the request is byte for byte the same as last time, that prefix is billed at the cached rate, around a tenth of the normal input price on several providers. Anything that edits an old message changes the prefix, and the cache misses from that point on.
 
-I had worked in this package before, on compression budget units (#4324). This time I wanted to know whether compression and prompt caching work against each other. I filed what I found as [issue #9901](https://github.com/vllm-project/semantic-router/issues/9901).
+I had worked in this package before, on compression budget units (#4324). This time I wanted to know whether compression and prompt caching work against each other. I reported what I found as [issue #9901](https://github.com/vllm-project/semantic-router/issues/9901), and after the issue was accepted on an independent reproduction, I sent the fix as [PR #10038](https://github.com/vllm-project/semantic-router/pull/10038).
 
 ## Symptom: fewer tokens saved, a bigger bill
 
@@ -43,18 +45,18 @@ The two runs sent almost the same number of tokens: 786k with the 400k window an
 
 Turning compression off does not help in this situation. Without it the request no longer fits the window.
 
-![Two consecutive calls of one agent session. With a 400k window every block of call N comes back unchanged in call N+1, and the prefix reuse is 94 percent at an input cost of 135k. With an 80k window the tool output T3 gets a new compression target on every call, so it comes out different and the cache misses from T3 onward: 64 to 67 percent prefix reuse, 385k to 407k input cost, and 9 to 10 of 32 calls breaking the prefix.](/images/semantic-router-9901/prefix-break.svg)
+![Two consecutive calls of one agent session at an 80k window. Before the fix, the old tool output T3 gets a new compression target on every call, so it comes out different and the cache misses from T3 onward: 64 to 67 percent prefix reuse, 385k to 407k input cost, and 9 to 10 of 32 calls breaking the prefix. With the fix, T3 shrinks to its own target and comes back byte for byte the same: 94 percent prefix reuse, 135k input cost, and no call breaking the prefix.](/images/semantic-router-9901/prefix-break.svg)
 
 ## Root cause: a target that moves every call
 
-`allocateGlobalBudget` in `pkg/contextcompression/service.go` walks the blocks it can shrink. The last one it touches gets a marginal target of `OriginalTokens - needed`, where `needed` is how many tokens still have to go. The client resends the uncompressed history on every call, so `needed` grows on every call, and that block is compressed to a different size each time. The request changes from that block onward.
+`allocateGlobalBudget` in `pkg/contextcompression/service.go` sorts the blocks it can shrink least relevant first and walks them until the request fits. Every block it touches gets its own `target_tokens`, except the last one. That marginal block gets `max(target, OriginalTokens - needed)`, where `needed` is how many tokens still have to go. The client resends the uncompressed history on every call, so `needed` grows on every call, and that one block is compressed to a different size each time. The request changes from that block onward.
 
-With `auto`, the target is `min(original, window - reserve)`, so `needed` stays at zero until the conversation outgrows the window. That is why the default looks stable in short tests and breaks only in long sessions.
+With `auto`, the target is `min(original, window - reserve)`, so `needed` stays at zero until the conversation outgrows the window. That is why the default looks stable in short tests and breaks only in long sessions. The partial target came in with #2813, and no test covered `allocateGlobalBudget`.
 
 The same path is reachable two other ways:
 
 - `applyContextOverflow` in `pkg/extproc/context_overflow.go` runs compression with `ModeAlways` and `TargetTokens = available`, which ends up in the same marginal target.
-- A numeric `max_tokens` or a `history` target hits it much earlier, without any window pressure. History chunks are also ranked against the latest user message, which changes on every instruction.
+- A numeric `max_tokens` hits it much earlier, without any window pressure.
 
 The cost metric hides all of this. `recordContextCompressionCostSavings` in `pkg/extproc/req_filter_context_compression.go` multiplies saved tokens by `PromptPer1M` and ignores the cached rate. So the Router reports a saving on exactly the calls that raise the input bill.
 
@@ -62,7 +64,7 @@ The cost metric hides all of this. `recordContextCompressionCostSavings` in `pkg
 
 I wrote two Go tests in `pkg/contextcompression` and ran them on a copy of upstream main (`6d5b26617`). Each one replays a synthetic, grep-heavy agent session: 8 instructions and 32 calls, with tool outputs generated from a fixed seed. After each call I compare the rendered request with the previous one. Prefix reused is the length of their common prefix over the tokens sent. Input cost counts a cached token as 0.1 and a newly written one as 1.25. Tokens are estimated as bytes/4, and each row is the range over 3 seeds.
 
-| Setting | Tokens sent | Prefix reused | Calls that broke the prefix | Input cost |
+| Setting (main) | Tokens sent | Prefix reused | Calls that broke the prefix | Input cost |
 |---|---|---|---|---|
 | No compression | 1.75-1.83M | 94% | 0 | 301-314k |
 | Default, 400k window | 786k | 94% | 0 | 135k |
@@ -70,34 +72,78 @@ I wrote two Go tests in `pkg/contextcompression` and ran them on a copy of upstr
 | Default, 50k window | 799-805k | 43-48% | 16-18 of 32 | 562-608k |
 | `max_tokens: 30000` | 857-866k | 71-72% | 11-12 of 32 | 361-376k |
 
-Two other runs fill in the picture. Compressing tool outputs and history with the `auto` budget reused 71% of the prefix and cost 319-320k, already above no compression. Driving the same session through the overflow path instead of the plugin reused 73-74% at an 80k window and cost 513-526k.
-
 The default, 400k row is the important control. It is the same policy and the same session, and it shows that compression on its own halves the bill. The loss comes only from rewriting blocks that were already sent.
 
-## Proposed direction
+## Constraints: what the fix could not do
 
-The expected behavior in the report is simple: a block that was already compressed should come out the same on later calls, unless the budget really needs more from it, and the saving metric should price the reused prefix at the cached rate.
+- **Every request still has to fit.** Compression is what keeps a long session inside the window. A fix that leaves an old block bigger has to take those tokens from somewhere else, and it must never push a request over the target.
+- **The current user turn needs its exact target.** My first version removed the partial target for every block. It broke `TestCurrentUserTruncationAcceptsPlainTextBracketHeadings`, because truncating the current user message relies on getting exactly the tokens that are left.
+- **Narrow first, state later.** On the issue, the maintainers asked for a narrow first fix before any per-session state, and for prefix stability to be kept separate from cost accounting.
+- **History has its own drift.** History chunks are ranked against the latest user message (`ir.go:298`), so they can change between instructions. That is a different cause, and this fix does not touch it.
 
-I proposed doing it in two steps:
+## Design: where the partial target is allowed
 
-1. Report the reused prefix and a cache-priced saving, so the cost of a rewrite is visible in the Router's own metrics. This stands on its own as a small accounting fix.
-2. Keep earlier edits stable per session, so a block that was compressed once is replayed byte for byte on later calls.
+I looked at four options:
 
-To check the second step was worth proposing, I tried a throwaway version that reuses each block's earlier replacement within the session. At `max_tokens: 30000` it reused 83-89% of the prefix and cost 197-259k, against 71-72% and 361-376k for the current code. That was a test harness, not a fix, and the report presents it that way. The issue is open and waiting for triage, and I have not written a PR.
+1. **Replay earlier edits per session.** I had tried a throwaway version of this for the report: reuse each block's earlier replacement within the session. At `max_tokens: 30000` it reused 83-89% of the prefix and cost 197-259k. It works, but it adds session state to a stateless compressor, and the maintainers asked for a narrow fix first.
+2. **Drop the partial target everywhere.** Every candidate shrinks to its own `target_tokens`. It is stateless and can only make requests smaller, but it broke current-user truncation, as above.
+3. **Keep the partial target only for the current user turn.** This is the one I chose. The current user turn is the newest message, so resizing it never moves the cached prefix, and current-user truncation keeps the exact target it depends on. Older blocks always shrink to their own target, so they come out the same on every later call.
+4. **Price the saving at the cached rate.** This is a real problem, but it is accounting, not prefix stability. Another contributor offered to take it as a separate PR, so I left it out of mine.
 
-## What I did not verify
+The cost of option 3 is that an older block can now be compressed a little more than the request strictly needed. In the repro that shows up as slightly fewer tokens sent, 786k instead of 796-801k at an 80k window.
 
-- **No live provider.** Cost is computed from the prefix with fixed cache prices. It has no cache TTL, no 1024-token cache granularity and no cache breakpoints.
-- **Not the default scorer.** The repro uses the lexical scorer, not the decision-model scorer the plugin uses by default.
-- **Estimated tokens.** Token counts are bytes/4, not a real tokenizer.
-- **Synthetic sessions.** The tool outputs are generated text, not a recorded agent trace.
-- **"No compression" is not a real option under a small window**, because the request would not fit. That is why the table compares the 80k and 50k rows against the same policy with a window that fits.
-- The `max_tokens: 30000` runs still ended over budget on some calls, in the current code and in the throwaway version alike.
+## The fix
+
+The whole change in `allocateGlobalBudget`:
+
+```diff
+ 		potential := max(0, candidates[index].plan.OriginalTokens-candidates[index].plan.TargetTokens)
+-		if potential > needed {
++		if potential > needed && candidates[index].plan.Kind == TargetCurrentUser {
+ 			candidates[index].plan.TargetTokens = max(
+ 				candidates[index].plan.TargetTokens,
+ 				candidates[index].plan.OriginalTokens-needed,
+```
+
+Because the default `auto` budget past the window, a numeric `max_tokens` and the overflow stage all go through this allocation, the one condition covers all three. The PR is 92 lines added and 1 removed, almost all of it the new test.
+
+## Verification
+
+**Test first.** `TestServiceKeepsCompressedToolOutputsStableAsHistoryGrows` in `service_test.go` replays a 12-call tool loop against a 4000-token window, once with the `auto` budget and once with a fixed request target. On every call it checks that a tool output compressed earlier is byte for byte the same, and that `TokensAfter` stays within `TargetRequestTokens`. It also fails if fewer than 3 calls were over the target, so the fixture cannot quietly stop exercising budget pressure. On main both subtests failed with:
+
+```
+call 4 rewrote call_0 again: 2620 bytes, was 456
+```
+
+With the fix, both pass.
+
+**The reproduction from the issue**, main vs the fix, same sessions and seeds:
+
+| Setting | Prefix reused | Calls that broke the prefix | Input cost |
+|---|---|---|---|
+| Default, 80k window | 64-67% → 94% | 9-10 → 0 | 385-407k → 135k |
+| Default, 50k window | 43-48% → 94% | 16-18 → 0 | 562-608k → 135k |
+| Overflow stage, 80k | 73-74% → 90% | 9-10 → 1 | 513-526k → 270-273k |
+| Overflow stage, 50k | 49-55% → 90% | 17-18 → 1 | 623-682k → 208-210k |
+| `max_tokens: 30000` | 71-72% → 91% | 11-12 → 1 | 361-376k → 171-174k |
+| Tool outputs + history, `auto`, 400k | 71%, unchanged | 15, unchanged | 319-320k, unchanged |
+
+With the fix, the default at an 80k or 50k window matches the 400k control exactly. The one break left in the other rows is the first call that crosses the trigger, where a raw block becomes compressed, and that one cannot be avoided. The history row is unchanged, as expected, because its drift comes from ranking against the latest user message. No call went over the window in any window row, before or after. The `max_tokens: 30000` runs ended over budget on 13 of 32 calls in both versions, which comes from a per-output floor and is a separate, older behavior.
+
+**What ran locally** (macOS arm64, Go 1.27.1, on upstream main `faa1007a1`):
+
+- `go test ./pkg/contextcompression/`: ok.
+- The compression, overflow and context tests in `pkg/extproc` (145 matched): ok.
+- `make config-schema-check`: passed.
+- `make check`: pre-commit hooks, codespell, go fmt, structure and architecture checks passed. `golangci-lint --new-from-rev upstream/main ./pkg/contextcompression`: 0 issues.
+- `make test-semantic-router`: 107 packages ok, 3 failed. The 5 failing tests in `extproc`, `protocolcodec` and `upstream` fail the same way on unmodified main on my machine. CI runs Go 1.25 on Linux, so I left those to CI.
+
+**What I did not verify.** Cost is computed from the prefix with fixed cache prices, not against a live provider, so it has no cache TTL, no 1024-token cache granularity and no cache breakpoints. The repro uses the lexical scorer, not the decision-model scorer the plugin uses by default. Token counts are bytes/4, and the sessions are generated text, not a recorded agent trace.
 
 ## Core concepts this exercised
 
 - **Prompt caching depends on prefix stability.** Removing tokens only saves money if the part already sent stays byte for byte the same. An edit to an old block costs every token after it.
 - **Incremental budgets drift.** A target computed from "what still needs to go" changes as the input grows, so a stateless compressor rewrites the same block differently on each call.
-- **Measure cost, not just tokens.** The token counts looked like a win at every window size. Only pricing cached and written tokens separately showed the 3x.
-- **Find the trigger a default hides.** The shipped config was stable in my first run. Reading why `auto` was stable showed the condition that breaks it, and a second test confirmed it.
-- **Report what was measured, and no more.** The issue names the scorer, the token estimate and the synthetic workload, and says plainly that nothing ran against a live provider.
+- **Put the flexibility where it is cheap.** Some block has to absorb the exact remainder. The newest message is the only one that can do it without moving the cached prefix.
+- **Measure cost, not just tokens.** The token counts looked like a win at every window size. Only pricing cached and written tokens separately showed the 3x, and showed the fix bringing it back down.
+- **A narrow fix before new state.** Per-session replay also worked, but one condition fixed the main path with no new state, and it left history drift and metric pricing as separate, smaller changes.

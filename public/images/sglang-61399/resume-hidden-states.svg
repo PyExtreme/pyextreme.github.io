@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 340" width="760" height="340" role="img" aria-labelledby="t d" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title id="t">Per-token hidden-state list of a retracted request, before and after the fix</title>
+<desc id="d">A request with a 4-token prompt is retracted after 2 output tokens and re-prefills 6 tokens. Before: the list holds the prompt matrix (rows 0 to 3), the vector for position 4, then a 6-row matrix for the whole re-prefill where the vector for position 5 belongs, then vectors 6 and 7. After: the re-prefill keeps only its last row, so item 2 is the vector for position 5 and the list matches a request that was never retracted.</desc>
+<style>.bg{fill:#fcfcfb}.ink{fill:#0b0b0b}.ink2{fill:#52514e}.box{fill:#f3f2ef;stroke:#d6d5d0}.bad{fill:#fbe9e5;stroke:#d0452b}.good{fill:#e6effa;stroke:#2a78d6}.badt{fill:#b3361f}.goodt{fill:#1f5fae}.mono{font-family:ui-monospace, SFMono-Regular, Menlo, monospace}.line{stroke:#9b9a95;fill:none}.arrow{fill:#9b9a95}@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.ink{fill:#ffffff}.ink2{fill:#c3c2b7}.box{fill:#24241f;stroke:#3d3d38}.bad{fill:#3a201b;stroke:#ef6a4f}.good{fill:#1b2a3d;stroke:#3987e5}.badt{fill:#ef8a73}.goodt{fill:#79acef}.line{stroke:#6f6e69}.arrow{fill:#6f6e69}}</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 0 L8 4 L0 8 z"/></marker></defs>
+<rect class="bg" x="0" y="0" width="760" height="340" rx="8"/>
+<text class="ink" x="40" y="34" font-size="17" font-weight="600">A resumed request gets one hidden state per token again</text>
+<text class="ink2" x="40" y="54" font-size="12.5">4-token prompt, retracted after 2 output tokens, then re-prefills 6 tokens (positions 0 to 5)</text>
+
+<text class="ink" x="40" y="114" font-size="14" font-weight="600">Before</text>
+<text class="ink2" x="40" y="132" font-size="12">whole block</text>
+<rect class="box" x="150" y="88" width="100" height="62" rx="6"/>
+<text class="ink2" x="200" y="111" font-size="11.5" text-anchor="middle">item 0</text>
+<text class="ink mono" x="200" y="132" font-size="11" text-anchor="middle">rows 0-3</text>
+<rect class="box" x="268" y="88" width="100" height="62" rx="6"/>
+<text class="ink2" x="318" y="111" font-size="11.5" text-anchor="middle">item 1</text>
+<text class="ink mono" x="318" y="132" font-size="11" text-anchor="middle">[4.0]</text>
+<rect class="bad" x="386" y="88" width="100" height="62" rx="6" stroke-width="1.5"/>
+<text class="badt" x="436" y="111" font-size="11.5" font-weight="600" text-anchor="middle">item 2</text>
+<text class="badt mono" x="436" y="132" font-size="11" text-anchor="middle">rows 0-5</text>
+<rect class="box" x="504" y="88" width="100" height="62" rx="6"/>
+<text class="ink2" x="554" y="111" font-size="11.5" text-anchor="middle">item 3</text>
+<text class="ink mono" x="554" y="132" font-size="11" text-anchor="middle">[6.0]</text>
+<rect class="box" x="622" y="88" width="100" height="62" rx="6"/>
+<text class="ink2" x="672" y="111" font-size="11.5" text-anchor="middle">item 4</text>
+<text class="ink mono" x="672" y="132" font-size="11" text-anchor="middle">[7.0]</text>
+<text class="badt" x="150" y="174" font-size="12">re-prefill stored as one item: a 6-row matrix where one vector belongs</text>
+
+<line class="line" x1="40" x2="720" y1="196" y2="196" stroke-width="1"/>
+
+<text class="ink" x="40" y="246" font-size="14" font-weight="600">After</text>
+<text class="ink2" x="40" y="264" font-size="12">last row only</text>
+<rect class="box" x="150" y="220" width="100" height="62" rx="6"/>
+<text class="ink2" x="200" y="243" font-size="11.5" text-anchor="middle">item 0</text>
+<text class="ink mono" x="200" y="264" font-size="11" text-anchor="middle">rows 0-3</text>
+<rect class="box" x="268" y="220" width="100" height="62" rx="6"/>
+<text class="ink2" x="318" y="243" font-size="11.5" text-anchor="middle">item 1</text>
+<text class="ink mono" x="318" y="264" font-size="11" text-anchor="middle">[4.0]</text>
+<rect class="good" x="386" y="220" width="100" height="62" rx="6" stroke-width="1.5"/>
+<text class="goodt" x="436" y="243" font-size="11.5" font-weight="600" text-anchor="middle">item 2</text>
+<text class="goodt mono" x="436" y="264" font-size="11" text-anchor="middle">[5.0]</text>
+<rect class="box" x="504" y="220" width="100" height="62" rx="6"/>
+<text class="ink2" x="554" y="243" font-size="11.5" text-anchor="middle">item 3</text>
+<text class="ink mono" x="554" y="264" font-size="11" text-anchor="middle">[6.0]</text>
+<rect class="box" x="622" y="220" width="100" height="62" rx="6"/>
+<text class="ink2" x="672" y="243" font-size="11.5" text-anchor="middle">item 4</text>
+<text class="ink mono" x="672" y="264" font-size="11" text-anchor="middle">[7.0]</text>
+<text class="goodt" x="150" y="306" font-size="12">only the state of the new token is kept: same list as a request never retracted</text>
+</svg>

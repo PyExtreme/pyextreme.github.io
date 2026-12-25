@@ -1,0 +1,135 @@
+---
+title: "Keeping SGLang's FlexKV layerwise load from evicting the prefix it extends"
+description: "Found, reported and fixed a bug in SGLang's FlexKV layerwise mode where loading a cache hit under memory pressure could evict the matched prefix, leaving its KV slots on the free list and a detached node that later crashes the scheduler."
+lede: "In SGLang's FlexKV layerwise mode, a prefix match can evict the very prefix it is about to extend. The match still reports the full length, the prefix's KV slots go back on the free list, and a later eviction trips an assert that takes the scheduler down. The fix is one lock around an eviction; the work was finding why only one of FlexKV's two load paths was exposed, and writing a CPU test that fails on main without a GPU or the flexkv package."
+project: "SGLang"
+repository: "sgl-project/sglang"
+repositoryUrl: "https://github.com/sgl-project/sglang"
+issueNumber: "#61421"
+contributionType: "Bug fix"
+technicalArea: "LLM inference serving / FlexKV layerwise KV cache loading"
+status: "PR Open"
+prMerged: false
+date: "2026-12-25"
+complexity: "Medium"
+impact: 12
+issueUrl: "https://github.com/sgl-project/sglang/issues/61421"
+prUrl: "https://github.com/sgl-project/sglang/pull/61436"
+stack:
+  - "Python"
+  - "PyTorch"
+  - "SGLang"
+  - "FlexKV"
+  - "Radix cache"
+  - "KV cache"
+highlight: "Stopped SGLang's FlexKV layerwise load from evicting the prefix it extends"
+shortSummary: "In FlexKV layerwise (IP) mode, SGLang loads a FlexKV hit from inside match_prefix, before any request holds a lock on the matched node. FlexKVRadixCache._allocate_and_load evicts to make room, and when the other cached entries are too small, it evicts the matched prefix too, then attaches the loaded tokens under the freed node. I filed the issue with a CPU repro and opened a PR that holds inc_lock_ref(last_node) across the evict and alloc, releasing it in finally. The new test builds the real FlexKVRadixCache with only the connector faked; it failed on main with the prefix slots on the free list and passes with the fix. Everything ran on CPU; a real FlexKV deployment and the GPU path are left to CI and maintainers."
+concepts:
+  - "Pinning a reference across a destructive operation"
+  - "Comparing two code paths to find the missing invariant"
+  - "Tests that fail for the right reason"
+  - "Faking only the platform boundary"
+  - "Naming adjacent bugs without bundling them"
+---
+
+## Context: FlexKV and the prefix tree
+
+[SGLang](https://github.com/sgl-project/sglang) is an LLM serving engine. Its **radix cache** keeps the KV of earlier prompts in a prefix tree, so a request that shares a prefix skips recomputing it. Each tree node owns a run of slots in the GPU KV pool. When the pool runs low, the tree evicts unlocked leaves, and a node that a running request depends on is protected by a lock count (`lock_ref`).
+
+**FlexKV** is an external KV store that SGLang can use as a second tier (`--enable-flexkv`). On a prefix match, `FlexKVRadixCache` asks FlexKV how many more tokens it holds past the on-device prefix, allocates slots for them, loads them in, and hangs a new node under the matched one. It does this in one of two modes:
+
+- **MP mode** loads back in `init_load_back`, which the prefill admission code calls inside `_lock_node(req.last_node)`.
+- **IP (layerwise) mode**, turned on with `FLEXKV_ENABLE_LAYERWISE_TRANSFER=1`, starts the load from `match_prefix` itself, through `_ip_match_prefix`.
+
+I found the bug reading this code, reproduced it on CPU, and filed [issue #61421](https://github.com/sgl-project/sglang/issues/61421).
+
+## Symptom: a full-length match on freed slots
+
+Setup for the repro: a 16-slot allocator with page size 1, an unrelated cached entry B in slots 1 to 6, the prefix A in slots 7 to 12, and 4 slots free. FlexKV serves the 8 tokens after A. Only the connector is faked, because it needs the flexkv package; the cache is the real `FlexKVRadixCache`. Output on main:
+
+```
+device_prefix_len: 14
+prefix slots: [7, 8, 9, 10, 11, 12] -> path: [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1, 2, 3, 4]
+path slots the allocator can hand out again: [7, 8, 9, 10, 11, 12]
+match again: AssertionError: parent does not have child key, 100
+```
+
+The match says 14 tokens are cached, but the first 6 of them are back on the free list, so the allocator can hand them to another request while this one still reads them as its prefix. Matching the same prompt again fails the assert in `RadixCache._delete_leaf`, which in a server takes the scheduler down.
+
+![Two rows. Before: prefix A has lock_ref 0, so evicting 8 tokens frees entry B and prefix A, the 8 loaded tokens hang under the freed A, the match says 14 and a re-match fails an assert. After: A is pinned, only B is evicted, A keeps slots 7 to 12, the loaded tokens attach under A, and a re-match returns 14.](/images/sglang-61421/prefix-pin.svg)
+
+## Root cause: an eviction with nothing pinned
+
+`_ip_match_prefix` in `python/sglang/srt/mem_cache/storage/flexkv/flexkv_radix_cache.py` looks up the FlexKV hit and calls `_allocate_and_load(last_node=base_res.last_device_node, ...)`. That helper makes room first: `self.evict(...)` when the allocator is short, or `evict_to_free_tokens` when the pools share memory. At that point `last_node` has `lock_ref` 0, because in IP mode no request has locked anything yet.
+
+The eviction asks for all 8 uncached tokens. After it takes B (6 tokens), the only leaf left is A, so A goes too. The helper then sets `new_node.parent = last_node` and adds the new node to `last_node.children`, attaching it under a node that is no longer in the tree. Its tokens are counted in `evictable_size_` but can't be reached from the root, and the next eviction that reaches it hits the assert.
+
+MP mode does the same thing in the same helper, but admission already holds the lock on `req.last_node` around it, so A can't be chosen. The bug has been there since the FlexKV integration (#29701).
+
+## Constraints
+
+- **Don't change MP mode.** It is correct today, so any fix has to leave its sizes and lock counts exactly as they are.
+- **Don't overclaim.** A design review pointed out that FlexKV never reaches the PD decode rematch path, so I left that out of the issue and PR.
+- **No flexkv in CI.** The connector module raises at import without the flexkv package and loads a Linux-only library. The repo already stubs such modules through `sys.modules` in its EIC and Mooncake tests, and its lint rules out building objects with `__new__`, so the test uses the real constructor with `torch.cuda.Stream` patched for CPU.
+- **A bigger rewrite exists.** Open PR #31781 reworks this file as part of a much larger feature, but it had been idle since November. I linked it rather than wait on it.
+
+## Design
+
+**Chosen: pin `last_node` inside `_allocate_and_load`.** Take `inc_lock_ref(last_node)` before the evict and alloc, and release it in `finally`. The raw inc/dec pair matches how this file and the rest of `mem_cache` take short-lived locks, and the LMCache unified cache pins its anchor the same way before allocating. In MP mode it just nests on the lock admission already holds. The lock is dropped before `load_fn` runs, and the load does no tree operations.
+
+Rejected:
+- **Lock at the `_ip_match_prefix` call site.** Same effect, a noisier diff, and it leaves the helper unsafe for the next caller.
+- **Evict only the shortfall.** Not the root cause; the test still fails.
+- **Skip eviction in IP mode.** Drops FlexKV hits exactly when the server is under load.
+- **Move IP loads under the admission lock.** That is the #31781 redesign, far too big for a bug fix.
+
+## The fix
+
+```python
+# Pin last_node before eviction: the loaded tokens attach under it.
+self.inc_lock_ref(last_node)
+try:
+    if shares_memory(allocator):
+        # The allocation takes these tokens in every sub-pool, as a decode does.
+        evict_to_free_tokens(self, allocator, uncached_len)
+    elif allocator.available_size() < uncached_len:
+        self.evict(EvictParams(num_tokens=uncached_len))
+    token_slots = allocator.alloc(uncached_len)
+finally:
+    self.dec_lock_ref(last_node)
+```
+
+With A pinned, the eviction can only take B, A keeps slots 7 to 12, and the loaded node attaches under a live parent. The PR adds 115 lines and removes 6, most of it the new test.
+
+## Verification
+
+I wrote `test_load_under_pressure_keeps_the_matched_prefix` in a new `test/registered/unit/mem_cache/test_flexkv_radix_cache.py` before the fix, registered for the CPU suite. On main it failed with `AssertionError: {7, 8, 9, 10, 11, 12} is not false`: the prefix slots were on the free list.
+
+My first test plan only covered the case where the load falls back. A design review showed that a fix that disabled the load, or one that leaked the lock, would also pass it, so I switched to the success path and added asserts for both.
+
+| Assert | What it catches |
+|---|---|
+| `device_prefix_len == len(prompt)` | a fix that just skips the load |
+| prefix keeps its original slots | slots moved or reassigned |
+| no overlap with a fresh alloc of every free slot | prefix slots back on the free list (fails on main) |
+| `protected_size() == 0` | a lock left behind |
+| a second match returns `len(prompt)` | the detached node and the `_delete_leaf` assert |
+
+An independent code review approved the change and noted that the slot-prefix assert also passes on main; the free-list overlap and the re-match are what catch the bug.
+
+What ran locally, all on CPU on my Mac:
+- The new test plus `test_registry.py`: 10 passed.
+- pre-commit on both files, all hooks clean.
+- A local before/after check of MP `init_load_back` on the fixed file: identical to upstream.
+
+Not run: a real FlexKV deployment, the layerwise transfer path on a GPU, or the shared-memory `evict_to_free_tokens` branch, which the test does not cover.
+
+Out of scope and named in the issue: when the layerwise alloc fails, the FlexKV lookup is never released (MP mode calls `release_pending` there), and the layerwise path ignores `is_probe`, so ranking probes also start loads.
+
+## Core concepts this exercised
+
+- **Pinning a reference across a destructive operation.** Any code that evicts and then attaches to a node it found earlier has to hold that node for the whole window. One `inc_lock_ref`/`dec_lock_ref` pair in `finally` closes it.
+- **Comparing two code paths to find the missing invariant.** MP and IP mode share the same helper. Only one was safe, and the difference was a lock the caller held, not anything in the helper.
+- **Tests that fail for the right reason.** A design review showed my first test plan would also pass a broken fix, so the final one checks the load happened, the slots stayed owned, and no lock leaked.
+- **Faking only the platform boundary.** The test stubs just the connector module and runs the real cache and allocator on CPU, so it fails on main without a GPU or flexkv.
+- **Naming adjacent bugs without bundling them.** The lookup leak and the probe behavior are real, but they are separate changes, so they went in the issue instead of the diff.

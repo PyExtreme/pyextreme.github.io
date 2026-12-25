@@ -1,0 +1,136 @@
+---
+title: "Keeping SGLang's hidden states one per token when a retracted request resumes"
+description: "Fixed SGLang's return_hidden_states output for requests that are retracted under memory pressure and resumed: the re-prefill was stored as a whole matrix inside the per-token list. Confirmed before and after on a GPU with real retraction."
+lede: "When SGLang runs short of KV memory it retracts requests and later resumes them by re-prefilling their prompt plus the tokens they already generated. With return_hidden_states on, that re-prefill was stored as one more item in the per-token list, so a request got a matrix where one vector belongs while its text stayed correct. The fix is a few lines; the work was finding a signal that means \"this is a resume\" at the point where results are processed, and then proving on a GPU that 47 of 48 real requests were hit."
+project: "SGLang"
+repository: "sgl-project/sglang"
+repositoryUrl: "https://github.com/sgl-project/sglang"
+issueNumber: "#61399"
+contributionType: "Bug fix"
+technicalArea: "LLM inference serving / scheduler retraction and hidden-state output"
+status: "PR Open"
+prMerged: false
+date: "2026-12-25"
+complexity: "Medium"
+impact: 11
+issueUrl: "https://github.com/sgl-project/sglang/issues/61399"
+prUrl: "https://github.com/sgl-project/sglang/pull/61400"
+stack:
+  - "Python"
+  - "SGLang"
+  - "PyTorch"
+  - "Scheduler"
+  - "KV cache"
+highlight: "Fixed corrupted hidden-state output for retracted SGLang requests"
+shortSummary: "With --enable-return-hidden-states, SGLang returns one matrix for the prompt and then one vector per generated token. A request that was retracted and resumed re-prefilled its prompt plus output, and _append_prefill_hidden_states stored that whole block as one list item, so the list had a matrix where a vector belongs. Tokens were unaffected, and the list length still matched the token count, so nothing looked wrong at a glance. I filed the issue with a CPU repro and fixed it by keeping only the last row of the block when the request already has stored hidden states, the same way input logprobs are skipped on a retract. The new unit test failed before the fix and passes after, 74 related tests pass on CPU, and on a rented L4 GPU machine 47 of 48 concurrent requests were retracted with every one of them broken before the fix and none after."
+concepts:
+  - "Finding a signal that means what you need"
+  - "Following an existing pattern in the codebase"
+  - "Differential repro against the real code path"
+  - "Checks that catch what a length check misses"
+  - "Staying out of a parallel PR's way"
+---
+
+## Context: hidden states and retraction
+
+[SGLang](https://github.com/sgl-project/sglang) is an LLM serving engine. With `--enable-return-hidden-states` on the server and `"return_hidden_states": true` on a request, it returns the model's hidden states next to the generated text: one matrix for the prompt, then one vector per generated token.
+
+When the KV pool runs out during decode, the scheduler **retracts** some running requests to free memory and resumes them later. For the normal non-disaggregated path, `Req.reprefill_action()` returns `KEEP_OUTPUT`: the request keeps the tokens it already generated and, on resume, re-prefills its prompt plus that output. Priority preemption takes the same path.
+
+I found this while reading the scheduler's result processing and filed it as [issue #61399](https://github.com/sgl-project/sglang/issues/61399).
+
+## Symptom: a matrix in a list of vectors
+
+A resumed request came back with the right tokens but a broken hidden-state list. I reproduced it on CPU at upstream commit `afcbc97df1` with a differential script that drives the real `SchedulerBatchResultProcessor` prefill and decode handlers and `Req.reset_for_retract`, using the fixtures from the existing hidden-state tests. It runs one request straight through and the same request retracted after 2 output tokens. Each hidden state is a one-number stand-in equal to its position:
+
+```
+output_ids ref      : [21, 22, 23, 24, 25]
+output_ids retracted: [21, 22, 23, 24, 25]
+hidden_states ref      : [[[0.0], [1.0], [2.0], [3.0]], [4.0], [5.0], [6.0], [7.0]]
+hidden_states retracted: [[[0.0], [1.0], [2.0], [3.0]], [4.0], [[0.0], [1.0], [2.0], [3.0], [4.0], [5.0]], [6.0], [7.0]]
+```
+
+The tokens match. The third item, which should be the vector for position 5, is the whole 6-row re-prefill block.
+
+![A 4-token prompt is retracted after 2 output tokens and re-prefills 6 tokens. Before the fix, item 2 of the hidden-state list is a 6-row matrix covering positions 0 to 5. After the fix, item 2 is the single vector for position 5, matching a request that was never retracted.](/images/sglang-61399/resume-hidden-states.svg)
+
+## Root cause: a resume looks like a new prompt
+
+`_append_prefill_hidden_states` in `managers/scheduler_components/batch_result_processor.py` handles every prefill the same way. With full capture (`return_hidden_states is True`), it appends the request's slice of the extend block as one item. For a fresh prompt that slice is the prompt matrix, which is correct. For a `KEEP_OUTPUT` resume the extend block is prompt plus kept output, and it gets appended as if it were a new prompt.
+
+Input logprobs already handle this case: `add_input_logprob_return_values` in `logprob_result_processor.py` returns early on a retract re-prefill, because those values were computed before the retract. Hidden states had no such check. `RESTART_GENERATION` is not affected because it resets `hidden_states` along with the rest of the per-token state.
+
+## Constraints: telling a resume apart at the right moment
+
+The fix needed a condition that is true for a resumed request at the moment its prefill results are processed, and false for everything else that goes through the same function:
+
+- **Fresh prompts must still store their full matrix**, including chunked prompts, where middle chunks store nothing and the last chunk stores the block.
+- **`"last"` mode and LAST capture must not change.**
+- **An open PR, #61010, edits the same function** for decode rows in mixed batches. The two fixes should not overlap.
+
+## Design
+
+**Chosen: treat a non-empty `req.hidden_states` as a resume.** Only the result processor writes that list, and `RESTART_GENERATION` resets it to empty, so a request that reaches a prefill with stored hidden states can only be a `KEEP_OUTPUT` resume. In that case I keep only the last row of the block: the state of the token this forward produces, which is the vector the next decode step would have added anyway.
+
+Rejected:
+- **The request's `is_retracted` flag.** It is cleared in `prepare_for_extend`, before results are processed, so it is already False here.
+- **Non-empty `output_ids`.** It would also match the mixed-batch decode rows that #61010 is changing, so the two fixes would collide.
+
+One side effect, written up in the PR: until #61010 lands, the full-capture decode-row case in mixed batches is also flattened, with the result #61010 expects. After it lands those rows return earlier and never reach this branch.
+
+## The fix
+
+```diff
+             req_hidden_states = logits_output.hidden_states[start:hidden_state_offset]
+-            if req.return_hidden_states is True:
++            if req.return_hidden_states is True and req.hidden_states:
++                # A retracted request re-prefills its output; its prompt block
++                # is already stored, so only the new token's state is kept.
++                req.hidden_states.append(req_hidden_states[-1].cpu().tolist())
++            elif req.return_hidden_states is True:
+                 req.hidden_states.append(req_hidden_states.cpu().clone().tolist())
+```
+
+The PR adds 26 lines and removes 1, most of it the test. Tokens and model outputs do not change, only the hidden-state list of a resumed request. A resumed request also copies one row to CPU instead of the whole block.
+
+## Verification
+
+I wrote `test_resumed_request_keeps_one_hidden_state_per_output_token` in `test_batch_result_processor_hidden_states.py` first, next to the existing prefill offset tests. It puts a fresh request and a resumed one in the same prefill batch. On unfixed code it failed with:
+
+```
+[[[30.0]], [31.0], [[30.0], [31.0], [32.0]]] != [[[30.0]], [31.0], [32.0]]
+```
+
+With the fix it passes, and the fresh request still stores its full matrix.
+
+What ran locally, on CPU on my Mac:
+- `test_batch_result_processor_hidden_states.py`, `test_batch_result_processor_flush_prefill.py`, `test_batch_result_processor_mamba_boundary.py`, `test_batch_result_processor_spec_grammar.py` and `test_retraction_order.py`: 74 passed.
+- The repro script fails on unfixed code and gives identical lists with the fix.
+- pre-commit on the changed files.
+
+The unit tests only show the result processor's logic, not that real retraction hits it, so I also ran it end to end on a rented L4 GPU machine with Qwen3-0.6B, upstream main at `afcbc97df1` and then main plus the patch. To make decode actually retract, the server used a small KV pool and a low conservativeness setting, and the client sent 48 concurrent `/generate` requests with `return_hidden_states: true` and 1024 new tokens each:
+
+```
+--enable-return-hidden-states --max-total-tokens 2048 --chunked-prefill-size 512
+--schedule-conservativeness 0.3 --attention-backend triton
+SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION=64
+```
+
+Without that environment variable, new requests reserve their full token budget and nothing retracts. The client checked each response for two things: the list length equals the completion token count, and no item after the first is a matrix.
+
+| Run | Requests | Retracted | Broken lists |
+|---|---|---|---|
+| Before the fix | 48 | 47 | 47 (every retracted one) |
+| With the fix | 48 | 47 | 0 |
+
+Before the fix, request 0 had a 511-row matrix at item 1004, the last chunk of its re-prefill. Every broken response still had 1024 items for 1024 tokens, so a length check alone would have passed. The one request that was never retracted came back fine in both runs. The unit test file also passed on that machine (9 passed). I posted these results on the PR.
+
+Left to upstream CI: the full test suite and other attention backends. The GPU run used the triton backend with CUDA graphs off, and a single small model.
+
+## Core concepts this exercised
+
+- **Finding a signal that means what you need.** The obvious flags were either already cleared or matched other cases. Non-empty stored hidden states works because I checked who writes that list and when it is reset.
+- **Following an existing pattern in the codebase.** Input logprobs already skip a retract re-prefill for the same reason, which made the fix easy to justify and easy to review.
+- **Differential repro against the real code path.** Running the same request with and without retraction through the real handlers made the bug obvious and gave the test its shape.
+- **Checks that catch what a length check misses.** The broken lists had the right length; only checking the shape of each item showed the damage.
+- **Staying out of a parallel PR's way.** Choosing a condition that does not overlap #61010 keeps the two fixes independent and lets either merge first.
