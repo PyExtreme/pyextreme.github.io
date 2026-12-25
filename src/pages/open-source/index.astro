@@ -5,7 +5,7 @@ import PageHeader from '../../components/PageHeader.astro';
 import StatStrip from '../../components/StatStrip.astro';
 import ContributionCard from '../../components/ContributionCard.astro';
 import { byScore } from '../../data/contribution-score';
-import { earlier, isMerged, upstreamProjects, upstreamStats } from '../../data/upstream';
+import { earlier, pipelineAreas, isMerged, upstreamProjects, upstreamStats } from '../../data/upstream';
 
 const contributions = (await getCollection('contributions', ({ data }) => !data.draft)).sort(byScore);
 const upstream = upstreamStats(contributions);
@@ -30,6 +30,20 @@ const complexityOptions = ['Hard', 'Medium', 'Simple'].filter((level) => contrib
 			<p>I contribute to {upstreamProjects}. My recent work focuses on request routing, caching and inference.</p>
 		</PageHeader>
 		<StatStrip items={stats} />
+		<section class="pipeline" aria-labelledby="pipeline-title">
+			<h2 id="pipeline-title" class="display-2">Across the inference pipeline</h2>
+			<p class="pipeline-intro">My work at each stage, merged or still open. I also review pull requests in these projects.</p>
+			<div class="pipeline-grid">
+				{pipelineAreas.map((area) => (
+					<div class="stage">
+						<h3>{area.name}</h3>
+						<ul>
+							{area.items.map((item) => <li>{item.text} <span>{item.project}</span></li>)}
+						</ul>
+					</div>
+				))}
+			</div>
+		</section>
 		<section class="contributions" aria-labelledby="contributions-title">
 			<div class="section-heading">
 				<h2 id="contributions-title" class="display-2">Contribution write-ups</h2>
@@ -84,6 +98,15 @@ const complexityOptions = ['Hard', 'Medium', 'Simple'].filter((level) => contrib
 </BaseLayout>
 
 <style>
+	.pipeline { padding-top: 40px; }
+	.pipeline .display-2 { margin-bottom: 8px; font-size: clamp(24px, 3vw, 32px); }
+	.pipeline-intro { margin: 0 0 20px; color: var(--ink-soft); font-size: 15px; }
+	.pipeline-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-top: 1px solid var(--line); border-left: 1px solid var(--line); }
+	.stage { padding: 16px 18px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+	.stage h3 { margin: 0 0 8px; font: 500 12px/1.5 var(--font-mono); letter-spacing: 0.04em; text-transform: uppercase; }
+	.stage ul { margin: 0; padding: 0; list-style: none; }
+	.stage li { margin: 0 0 5px; color: var(--ink-soft); font-size: 13.5px; line-height: 1.45; }
+	.stage li span { color: var(--ink); font: 700 11px var(--font-mono); white-space: nowrap; }
 	.contributions { padding-top: 40px; }
 	.contributions .section-heading { margin-bottom: 24px; }
 	.contribution-controls { display: flex; flex-wrap: wrap; gap: 8px 12px; }
@@ -112,9 +135,13 @@ const complexityOptions = ['Hard', 'Medium', 'Simple'].filter((level) => contrib
 	.earlier p { color: var(--ink-soft); }
 	.earlier-links { display: flex; gap: 14px; }
 	.earlier-links a { color: var(--ink); font: 500 13px/1.8 var(--font-mono); }
+	@media (max-width: 900px) {
+		.pipeline-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+	}
 	@media (max-width: 640px) {
 		.earlier li { grid-template-columns: 1fr; }
 		.contributions { padding-top: 32px; }
+		.pipeline-grid { grid-template-columns: minmax(0, 1fr); }
 		.segmented button { padding: 8px 10px; }
 	}
 </style>

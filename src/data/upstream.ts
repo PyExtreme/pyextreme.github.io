@@ -57,3 +57,62 @@ export const earlier = [
 		links: [{ label: '#680', href: 'https://github.com/pytorch/ignite/pull/680' }],
 	},
 ];
+
+/** Core inference-pipeline stages, each with a one-line note per piece of upstream work (merged or open). */
+export const pipelineAreas: { name: string; items: { text: string; project: string }[] }[] = [
+	{
+		name: 'Gateway and API',
+		items: [
+			{ text: 'Pool failover on connect failure or overload', project: 'Dynamo' },
+			{ text: 'Circuit breaking, stalled-round timeouts, Idempotency-Key', project: 'vLLM project' },
+			{ text: 'Envoy ExtProc streaming; Claude Code and Codex on one gateway', project: 'vLLM project' },
+			{ text: 'Response caching, budget resets, pass-through, Gemini Live realtime', project: 'LiteLLM' },
+			{ text: 'Pod blacklist and empty error bodies', project: 'AIBrix' },
+			{ text: 'Responses and completions fixes in the OpenAI API', project: 'vLLM, SGLang' },
+		],
+	},
+	{
+		name: 'Routing and scheduling',
+		items: [
+			{ text: 'Status header parsing, async broker, EPP data layer', project: 'llm-d' },
+			{ text: 'Flow-control headroom', project: 'llm-d' },
+			{ text: 'Responses through the EPP; sessions pinned to a DP rank', project: 'Dynamo' },
+			{ text: 'Discovery workers for P/D routing', project: 'vLLM Router' },
+			{ text: 'No retries on unreadable 4xx bodies', project: 'vLLM project' },
+		],
+	},
+	{
+		name: 'KV and prefix cache',
+		items: [
+			{ text: 'Prefix entries cut at the engine block, rolled back on gRPC failover, priced by tier', project: 'llm-d' },
+			{ text: 'Prefix-cache reset without preemption', project: 'vLLM' },
+			{ text: 'FlexKV layerwise loads and joint_lru eviction', project: 'SGLang' },
+			{ text: 'Compressed tool outputs kept stable for the prompt cache', project: 'vLLM project' },
+		],
+	},
+	{
+		name: 'Disaggregated serving',
+		items: [
+			{ text: 'Prefill and decode kept on one rollout revision', project: 'llm-d' },
+			{ text: 'Pipeline-parallel prefill for unified-memory PD', project: 'SGLang' },
+			{ text: 'Overflow checks in memory registration', project: 'NIXL' },
+		],
+	},
+	{
+		name: 'Engine and kernels',
+		items: [
+			{ text: 'Health checks on idle MoE DP ranks', project: 'vLLM' },
+			{ text: 'Batch-invariant RMSNorm; hidden states after retraction; gRPC ownership fencing', project: 'SGLang' },
+			{ text: 'Multimodal validation errors as 400s', project: 'Dynamo' },
+			{ text: 'Streaming data race in the simulator', project: 'llm-d' },
+		],
+	},
+	{
+		name: 'Agents and safety',
+		items: [
+			{ text: 'Thunder Agent sessions resume on another pod', project: 'llm-d' },
+			{ text: 'Response and tool-result guards; session memory across replicas', project: 'vLLM project' },
+			{ text: 'Guardrails that must load at boot', project: 'LiteLLM' },
+		],
+	},
+];
