@@ -11,7 +11,7 @@ const contributions = (await getCollection('contributions', ({ data }) => !data.
 const upstream = upstreamStats(contributions);
 const stats = [
 	{ value: upstream.total, label: 'Upstream contributions' },
-	{ value: upstream.merged, label: 'Merged, approved or recognized' },
+	{ value: upstream.merged, label: 'Merged' },
 	{ value: upstream.open, label: 'Pull requests open' },
 	{ value: contributions.length, label: 'Technical write-ups' },
 ];
@@ -32,7 +32,7 @@ const complexityOptions = ['Hard', 'Medium', 'Simple'].filter((level) => contrib
 		<StatStrip items={stats} />
 		<section class="pipeline" aria-labelledby="pipeline-title">
 			<h2 id="pipeline-title" class="display-2">Across the inference pipeline</h2>
-			<p class="pipeline-intro">My work at each stage, merged or still open. I also review pull requests in these projects.</p>
+			<p class="pipeline-intro">My work at each stage, merged or still open. I also architect designs and review pull requests in these projects.</p>
 			<div class="pipeline-grid">
 				{pipelineAreas.map((area) => (
 					<div class="stage">
@@ -51,8 +51,8 @@ const complexityOptions = ['Hard', 'Medium', 'Simple'].filter((level) => contrib
 					<label class="project-filter">
 						Status
 						<select id="status-filter">
-							<option value="All">All statuses ({contributions.length})</option>
-							{statusOptions.map(({ status, count }) => <option value={status}>{status} ({count})</option>)}
+							<option value="All">All statuses</option>
+							{statusOptions.map(({ status }) => <option value={status}>{status}</option>)}
 						</select>
 					</label>
 					{complexityOptions.length > 1 && (
