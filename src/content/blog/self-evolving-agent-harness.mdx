@@ -3,6 +3,7 @@ title: "An agent that rewrites its own harness, and how much of the gain was luc
 description: "I built a loop where one model reads another model's failures and edits its prompt, tools, control flow, skills and memory, with no weight updates. It gained 14 points on held-out questions. Then I took away a shortcut, found the loop was keeping noise, and rebuilt the accept rule until a kept edit could be trusted."
 lede: "You can make an agent better without training it: change its prompt, its tools, or the steps it follows. You can also let another model do that editing, in a loop. This post builds such a loop from scratch, shows what it learned, and spends most of its time on the harder question of whether an improvement is real."
 date: "2026-12-23"
+updated: "2026-12-26"
 tags:
   - "AI agents"
   - "Self-improving agents"
@@ -27,13 +28,50 @@ All of it cost about **$5 of spot GPU time** on one NVIDIA L4. Each setting was 
 
 ## What you will learn
 
-1. What a harness is, and how to turn it into data that another model can edit safely.
-2. How a propose, test, keep-or-rollback loop works.
-3. Four ways such a loop fools itself: benchmark shortcuts, no-op edits, repeated proposals, and winner's curse.
-4. How to build an accept rule that resists each one.
-5. What limits the loop once you can trust it.
+1. How a tool-using agent works inside, and what small models get wrong.
+2. What a harness is, and how to turn it into data that another model can edit safely.
+3. How a propose, test, keep-or-rollback loop works, and how to test it without a GPU.
+4. Four ways such a loop fools itself: benchmark shortcuts, no-op edits, repeated proposals, and winner's curse.
+5. How to build an accept rule that resists each one.
+6. What limits the loop once you can trust it.
 
 ## Part 1: the ideas you need
+
+If you have trained models, you already know most of this. It is hyperparameter search where the parameters are text and settings, and a language model picks the next trial.
+
+| In model training | In this project |
+|---|---|
+| Model config | The harness, stored as JSON |
+| Optuna picks the next trial | A second model reads failures and proposes an edit |
+| Train, validation and test sets | The same, plus a fresh "confirm" set added later |
+| Model selection | Keep the edit or roll it back |
+
+### An agent is a while loop
+
+The model only writes text. My code reads that text, runs the tool, and pastes the result back into the conversation:
+
+```python
+while steps < max_steps:
+    steps += 1
+    reply = llm.chat(messages, stop=["\nObservation:"])
+    messages.append({"role": "assistant", "content": reply})
+    tool, arg = parse_action(reply)          # "Action: search[Ada Lovelace]"
+    if tool == "finish":
+        break
+    result = run_tool(tool, arg)
+    messages.append({"role": "user", "content": "Observation: " + result})
+```
+
+The chat API remembers nothing between calls. The whole conversation is sent again at every step.
+
+Small models break this loop in a few predictable ways, and the code has to handle each one:
+
+| What the model does | What the code does |
+|---|---|
+| Invents its own tool result | Stops generation at `Observation:` |
+| Writes several actions at once | Runs the first and drops the rest |
+| Writes no valid action | Sends back an error message and lets it retry |
+| Runs out of steps | Makes one last call that asks for an answer |
 
 ### The harness is everything except the weights
 
@@ -62,11 +100,21 @@ Five kinds of edit are allowed:
 | **Skills** | short named procedures, added always or when a keyword appears |
 | **Memory** | short lessons, recalled when their keys match the question |
 
-The editor never writes code. It returns a small list of operations, such as "set `snippet_sents` to 3", and each one is checked against limits before anything runs. The parent genome is never modified, so rollback is free.
+The editor never writes code. It returns a short list of operations like this one:
+
+```json
+{"op": "set", "path": "tools.search.k", "value": 5}
+```
+
+The code copies the parent genome, then checks the path, the type, the range and the text length before anything runs. In the last iteration of the first run, the editor asked for 8 sentences per hit. The limit is 5. The edit was refused and nothing broke. Treat a model's output like input from a stranger on the internet.
+
+Two things come free with this design. Rollback costs nothing because the parent is never modified. And hashing the JSON gives every harness an ID, which makes it easy to cache scores and spot duplicates.
 
 ### The task
 
-The benchmark is [HotpotQA](https://arxiv.org/abs/1809.09600). Each question comes with 10 Wikipedia paragraphs, and you need two of them to answer. My agent cannot see the paragraphs. It can `search` them, which returns the top hits with a short snippet each, or `open` one in full. The score is **F1**, the word overlap between its answer and the correct one.
+The benchmark is [HotpotQA](https://arxiv.org/abs/1809.09600). Each question comes with 10 Wikipedia paragraphs, and you need two of them to answer. My agent cannot see the paragraphs. It can `search` them, which returns the top hits with a short snippet each, or `open` one in full. `search` uses BM25, which matches keywords and gives rare words more weight.
+
+The score is **F1**, the word overlap between its answer and the correct one. If the agent says "John Smith Jr" and the answer is "John Smith", two of its three words are right (precision 2/3) and nothing is missing (recall 1). F1 is 0.8. No second model is needed as a judge, which would cost more and add its own noise.
 
 Here is a real failure from the starting agent, shortened:
 
@@ -94,7 +142,33 @@ Each iteration does five things:
 
 After the last iteration, the starting harness and the final one are both scored on 300 **test** questions.
 
+The meta-agent is a single model call. It is set up very differently from the agent it edits:
+
+| | Agent (1.7B) | Meta-agent (8B) |
+|---|---|---|
+| Temperature | 0, for stable scores | 0.7, for varied ideas |
+| Thinking | off, for speed | on |
+| Tokens used in the first run | 7.6M | 74k |
+
+About 99% of the tokens went into scoring. Proposing an edit is cheap. Finding out whether it worked is what costs money.
+
+### Deciding whether an edit helped
+
 "By enough" needs a definition. Both harnesses answer the same questions, so I take the F1 difference on each one and average them. The **standard error** says how much that average would wobble with a different set of 100 questions. My first rule was: keep an edit if it gains at least 1 point and at least one standard error. That is a low bar, and most of this post is about what got over it.
+
+Here is that rule on the first edit it ever kept:
+
+- The average gain was 4.5 points.
+- The per-question differences had a standard deviation of 43 points. Over 100 questions, that gives a standard error of 43 / √100 = 4.3.
+- The gain is barely more than one standard error. It passed.
+
+Comparing question by question is worth doing. Hard questions are hard for both harnesses, and that difficulty cancels out. Without the pairing, the standard error would have been 6.5.
+
+It was still weak evidence. The edit improved 17 questions, hurt 14 and left 69 alone. An edit that does nothing useful clears a one-standard-error bar about 16% of the time. Try 10 independent useless edits and there is about an 82% chance that at least one gets kept.
+
+### Test the plumbing with a fake model
+
+A bug in the loop is expensive to find on a GPU. I wrote a fake model that returns scripted replies, and the whole loop runs against it: one edit kept, one rolled back, one refused. The suite has 36 tests and finishes in under a second on a laptop. It proves the plumbing works. It says nothing about whether the agent is any good.
 
 ## Part 2: the first run, and the shortcut it found
 
@@ -214,6 +288,8 @@ The two models ran as two vLLM servers on one 24 GB GPU. Three launches died at 
 - **Lower `--gpu-memory-utilization` on the second server anyway.** vLLM still checks free memory against that fraction at startup, even when the cache size is set by hand.
 - **A readiness check must also check that the process is alive.** Mine polled the health endpoint for 15 minutes on a server that had died after 5.
 
+Two habits kept the bill small. Every score is written to disk and copied off the machine every two minutes, which means an interrupted spot instance can pick up where it stopped. And each machine starts with a shutdown timer that fires whatever else goes wrong.
+
 ## Lessons I would pass on
 
 1. **Score the same system twice before you compare two systems.** If the score moves by 2 points on its own, a 2-point gain means nothing.
@@ -222,6 +298,38 @@ The two models ran as two vLLM servers on one 24 GB GPU. Three launches died at 
 4. **Confirm winners on questions that played no part in picking them.** This was the most useful single change, and it only costs extra when something passes.
 5. **Log every proposal, not only the kept ones.** The repeated-proposal bug was visible only in the rejected rows.
 6. **Watch what leaks from the optimiser's view into the agent's.** Mine saw the gold answers and wrote instructions about them.
+
+## Try it yourself
+
+You can learn most of this without a GPU.
+
+1. **Write the agent loop from memory** with only `search` and `finish`. A 1.7B model running locally under Ollama is enough.
+2. **Score it on 20 questions and read every failure.** Sort them by hand. If you cannot name the most common one, a meta-agent will struggle too.
+3. **Be the meta-agent.** Write one edit and guess its gain before you score it.
+4. **Score the unchanged agent twice.** Compare that difference with the gain from your edit.
+
+Then see if you can answer these before opening them.
+
+<details>
+<summary>Why does the meta-agent see training failures but never validation ones?</summary>
+
+It sees the correct answers next to each failure. If those came from the validation set, it could write an edit that fits those exact questions, and the validation score would stop measuring anything general.
+
+</details>
+
+<details>
+<summary>Why re-score a parent whose score is already saved?</summary>
+
+The saved score is one noisy draw. Scoring the parent again shows how far the number moves when nothing has changed, and a real gain has to be bigger than that.
+
+</details>
+
+<details>
+<summary>Why can an edit pass validation and still be useless?</summary>
+
+Many edits are tried on the same 100 questions, and the winner is picked by its score. Some of that score is luck. Fresh questions do not share the luck.
+
+</details>
 
 ## What is still open
 
