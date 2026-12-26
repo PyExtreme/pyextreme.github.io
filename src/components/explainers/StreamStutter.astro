@@ -1,0 +1,98 @@
+---
+// Real token arrival times for four streams when a 16,000-token prompt joins. One tick is one token.
+import data from '../../data/blog/gpu-prompt.json';
+
+type View = { ttft: number; worst: number; streams: number[][] };
+const stutter = data.stutter as Record<string, View>;
+const views = Object.entries(stutter).map(([id, v]) => {
+	const during = v.streams.reduce((n, s) => n + s.filter((t) => t >= 0 && t <= v.ttft).length, 0) / v.streams.length;
+	return { id, ...v, rate: during / (v.ttft / 1000) };
+});
+const first = '2048-cold';
+const W = 680, X0 = 58, X1 = 672, LANE = 26, TOP = 26;
+const sx = (ms: number) => X0 + ((ms + 1000) / 8000) * (X1 - X0);
+const bottom = TOP + 4 * LANE;
+---
+
+<figure class="sst theme-light" data-stutter data-prompt="cold" data-budget="2048">
+	<figcaption class="sst-head">
+		<span class="sst-eyebrow">Interactive · real token timings, one tick per token</span>
+		<div class="sst-controls">
+			<div class="sst-seg" role="group" aria-label="Long prompt">
+				<button type="button" data-set-prompt="cold" aria-pressed="true">Long prompt is new</button>
+				<button type="button" data-set-prompt="cached" aria-pressed="false">Already cached</button>
+			</div>
+			<div class="sst-seg" role="group" aria-label="Tokens per step">
+				<button type="button" data-set-budget="2048" aria-pressed="true">2,048 per step</button>
+				<button type="button" data-set-budget="512" aria-pressed="false">512 per step</button>
+			</div>
+		</div>
+	</figcaption>
+	{views.map((v) => (
+		<div data-view={v.id} hidden={v.id !== first}>
+			<div class="sst-scroll">
+				<svg viewBox={`0 0 ${W} ${bottom + 34}`} role="img" aria-label={`Longest pause ${v.worst} milliseconds. The long prompt got its first token after ${v.ttft} milliseconds.`}>
+					<rect x={sx(0)} y={TOP - 4} width={sx(v.ttft) - sx(0)} height={4 * LANE + 4} class="sst-band" />
+					<text x={sx(0)} y={TOP - 11} class="sst-lab">long prompt being processed</text>
+					{v.streams.map((s, i) => (
+						<g>
+							<text x="0" y={TOP + i * LANE + 14} class="sst-lab">User {i + 1}</text>
+							<path d={s.map((t) => `M${sx(t).toFixed(1)} ${TOP + i * LANE + 2}v16`).join('')} class="sst-tick" />
+						</g>
+					))}
+					<line x1={X0} x2={X1} y1={bottom + 4} y2={bottom + 4} class="sst-axis" />
+					{[-1, 0, 1, 2, 3, 4, 5, 6, 7].map((t) => <text x={sx(t * 1000)} y={bottom + 20} text-anchor={t === 7 ? 'end' : 'middle'} class="sst-num">{t} s</text>)}
+				</svg>
+			</div>
+			<dl class="sst-stats">
+				<div><dt>Longest pause</dt><dd>{v.worst} ms</dd></div>
+				<div><dt>Speed per user meanwhile</dt><dd>{v.rate.toFixed(1)} tokens/s</dd></div>
+				<div><dt>Long prompt's first token</dt><dd>{v.ttft < 1000 ? `${v.ttft} ms` : `${(v.ttft / 1000).toFixed(1)} s`}</dd></div>
+			</dl>
+		</div>
+	))}
+	<p class="sst-note">A 16,000-token prompt arrives at 0 s while four users are reading their answers. Each view is one real run, the one whose longest pause was the median of 10.</p>
+</figure>
+
+<style is:global>
+	.sst { margin: 2.4em 0; padding: 20px 20px 14px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 15px; line-height: 1.5; }
+	.sst-head { display: grid; gap: 12px; margin-bottom: 16px; }
+	.sst-eyebrow { font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.sst-controls { display: flex; flex-wrap: wrap; gap: 10px; }
+	.sst-seg { display: inline-flex; border: 1px solid var(--line-strong); border-radius: 8px; overflow: hidden; }
+	.sst-seg button { font: 500 12px/1.2 var(--font-mono); padding: 8px 12px; border: 0; background: transparent; color: var(--ink-soft); cursor: pointer; }
+	.sst-seg button + button { border-left: 1px solid var(--line-strong); }
+	.sst-seg button[aria-pressed='true'] { background: var(--ink); color: var(--paper); }
+	.sst svg { display: block; width: 100%; height: auto; }
+	.sst-band { fill: #eef1ef; }
+	.sst-tick { stroke: #257de0; stroke-width: 1.5; fill: none; }
+	.sst-axis { stroke: var(--line-strong); stroke-width: 1; }
+	.sst-lab { fill: var(--ink-soft); font: 500 12px var(--font-sans); }
+	.sst-num { fill: var(--muted); font: 400 11px var(--font-mono); }
+	.sst-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px 20px; margin: 14px 0 6px; }
+	.sst-stats dt { color: var(--muted); font-size: 12.5px; }
+	.sst-stats dd { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
+	.sst-note { margin: 10px 0 0; color: var(--muted); font-size: 13px; }
+	@media (max-width: 640px) {
+		.sst { padding: 14px 12px 10px; }
+		.sst-scroll { overflow-x: auto; }
+		.sst svg { width: 620px; max-width: none; }
+	}
+</style>
+
+<script>
+	for (const fig of document.querySelectorAll<HTMLElement>('[data-stutter]')) {
+		const wire = (attr: 'prompt' | 'budget', selector: string) => {
+			const buttons = fig.querySelectorAll<HTMLButtonElement>(selector);
+			buttons.forEach((b) =>
+				b.addEventListener('click', () => {
+					fig.dataset[attr] = attr === 'prompt' ? b.dataset.setPrompt : b.dataset.setBudget;
+					buttons.forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+					fig.querySelectorAll<HTMLElement>('[data-view]').forEach((v) => (v.hidden = v.dataset.view !== `${fig.dataset.budget}-${fig.dataset.prompt}`));
+				}),
+			);
+		};
+		wire('prompt', '[data-set-prompt]');
+		wire('budget', '[data-set-budget]');
+	}
+</script>

@@ -1,0 +1,75 @@
+---
+// Where one decode step goes at 1 to 64 users. Arithmetic from three inputs, against the measured time per token.
+import data from '../../data/blog/gpu-prompt.json';
+
+const BANDWIDTH = 300e9; // NVIDIA L4, bytes per second
+const WEIGHTS = 7.56 * 2 ** 30;
+const KV_PER_TOKEN = 36 * 8 * 128 * 2 * 2;
+const cold = (n: '128' | '1024') => data.prefill[n].cold[0];
+// Each user holds about 1,100 tokens, and per token written the GPU also reads 5 prompt tokens (1,000 in, 200 out).
+const weights = (WEIGHTS / BANDWIDTH) * 1000;
+const cache = ((1100 * KV_PER_TOKEN) / BANDWIDTH) * 1000;
+const tokens = (6 * (cold('1024') - cold('128'))) / (1024 - 128);
+const other = data.load[0].tpot_p50_ms - weights - cache - tokens;
+const rows = data.load.filter((r) => r.concurrency <= 64).map((r) => {
+	const n = r.concurrency;
+	const parts = [
+		{ id: 'weights', ms: weights },
+		{ id: 'other', ms: other },
+		{ id: 'cache', ms: cache * n },
+		{ id: 'tokens', ms: tokens * n },
+	];
+	return { n, parts, sum: parts.reduce((s, p) => s + p.ms, 0), measured: r.tpot_p50_ms, each: r.tpot_p50_ms / n };
+});
+const labels: Record<string, string> = { weights: 'Read the model (once)', other: 'Everything else', cache: "Read each user's cache", tokens: "Process each user's tokens" };
+const MAX = 130;
+---
+
+<figure class="sc theme-light">
+	<figcaption class="sc-eyebrow">One step on the L4 · bars are arithmetic, black lines are measured</figcaption>
+	<div class="sc-key">{Object.entries(labels).map(([id, l]) => <span><i class={`sc-${id}`}></i>{l}</span>)}<span><i class="sc-line"></i>Measured</span></div>
+	<div class="sc-table" role="table" aria-label="Time per step by number of users">
+		<div class="sc-row sc-hd" role="row"><span role="columnheader">Users</span><span role="columnheader">Time for one step</span><span role="columnheader">Sum</span><span role="columnheader">Measured</span><span role="columnheader">Per token</span></div>
+		{rows.map((r) => (
+			<div class="sc-row" role="row">
+				<span role="cell">{r.n}</span>
+				<div class="sc-bar" role="cell" title={r.parts.map((p) => `${labels[p.id]}: ${p.ms.toFixed(1)} ms`).join('\n')}>
+					{r.parts.map((p) => <i class={`sc-${p.id}`} style={`width:calc(${(100 * p.ms) / MAX}% - 1px)`}></i>)}
+					<b style={`left:${(100 * r.measured) / MAX}%`}></b>
+				</div>
+				<span role="cell">{r.sum.toFixed(0)} ms</span>
+				<span role="cell">{r.measured.toFixed(0)} ms</span>
+				<strong role="cell">{r.each.toFixed(1)} ms</strong>
+			</div>
+		))}
+	</div>
+	<p class="sc-note">Every user gets one token per step. "Per token" is the measured step divided by the number of users.</p>
+</figure>
+
+<style is:global>
+	.sc { margin: 2.4em 0; padding: 20px 20px 14px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 14px; line-height: 1.45; }
+	.sc-eyebrow { margin-bottom: 12px; font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.sc-key { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-bottom: 16px; font-size: 12.5px; }
+	.sc-key span { display: inline-flex; align-items: center; gap: 6px; }
+	.sc-key i { width: 12px; height: 12px; border-radius: 2px; }
+	.sc-key .sc-line { width: 2px; height: 16px; border-radius: 0; background: var(--ink); }
+	.sc-row { display: grid; grid-template-columns: 40px minmax(0, 1fr) 54px 66px 66px; gap: 10px; align-items: center; margin-bottom: 10px; text-align: right; font-variant-numeric: tabular-nums; }
+	.sc-row > :first-child { font-weight: 600; }
+	.sc-hd { color: var(--muted); font-size: 12px; }
+	.sc-hd > :first-child { font-weight: 400; }
+	.sc-hd > :nth-child(2) { text-align: left; }
+	.sc-bar { position: relative; display: flex; gap: 1px; height: 18px; }
+	.sc-bar i { height: 100%; }
+	.sc-bar i:last-of-type { border-radius: 0 4px 4px 0; }
+	.sc-bar b { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--ink); box-shadow: 0 0 0 1px #fff; }
+	.sc-weights { background: #257de0; }
+	.sc-other { background: #b4bdb8; }
+	.sc-cache { background: #e07b1a; }
+	.sc-tokens { background: #118161; }
+	.sc-note { margin: 12px 0 0; color: var(--muted); font-size: 13px; }
+	@media (max-width: 640px) {
+		.sc { padding: 14px 12px 10px; }
+		.sc-row { grid-template-columns: 34px minmax(0, 1fr) 62px 56px; gap: 8px; font-size: 13px; }
+		.sc-row > :nth-child(3) { display: none; }
+	}
+</style>

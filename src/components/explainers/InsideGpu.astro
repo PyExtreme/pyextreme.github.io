@@ -1,0 +1,76 @@
+---
+// One NVIDIA L4 running Qwen3-4B. Memory split is from the vLLM startup log, drawn to scale.
+// Speeds are NVIDIA's published figures: 300 GB/s, 242 TFLOPS bf16 with sparsity, half without.
+const total = 23034 / 1024;
+const memory = [
+	{ id: 'weights', label: 'The model', gib: 7.56, note: '4 billion numbers. They never change.' },
+	{ id: 'cache', label: 'The cache', gib: 11.95, note: 'What it remembers about each prompt. Shared by all users.' },
+	{ id: 'rest', label: 'Working space', gib: total - 7.56 - 11.95, note: 'Scratch memory, and a margin vLLM leaves free.' },
+];
+const read = 27.1, math = 0.07;
+---
+
+<figure class="ig theme-light">
+	<figcaption class="ig-eyebrow">Inside one NVIDIA L4 · memory drawn to scale</figcaption>
+	<div class="ig-card">
+		<div class="ig-box">
+			<div class="ig-title">Memory, 24 GB</div>
+			<div class="ig-mem">
+				{memory.map((m) => (
+					<div class={`ig-part ig-${m.id}`} style={`flex-grow:${m.gib.toFixed(2)}`}>
+						<strong>{m.label} · {(Math.round(m.gib * 10 + 1e-6) / 10).toFixed(1)} GiB</strong>
+						<span>{m.note}</span>
+					</div>
+				))}
+			</div>
+		</div>
+		<div class="ig-pipe"><span>300 GB</span><span>per second</span><i aria-hidden="true"></i></div>
+		<div class="ig-box ig-chip">
+			<div class="ig-title">Chip</div>
+			<div class="ig-cores" aria-hidden="true">{Array.from({ length: 48 }, () => <i></i>)}</div>
+			<p>About 121 trillion calculations a second. It can only work on what has arrived through the pipe.</p>
+		</div>
+	</div>
+	<div class="ig-race">
+		<div class="ig-title">Writing one token for one user</div>
+		<div class="ig-row"><span>Read the model</span><b><i style="width:100%"></i></b><em>{read.toFixed(0)} ms</em></div>
+		<div class="ig-row"><span>Do the maths</span><b><i style={`width:${(100 * math) / read}%`}></i></b><em>{math} ms</em></div>
+	</div>
+	<p class="ig-note">Memory split from the vLLM startup log. The two times are arithmetic from NVIDIA's published speeds, and real runs are slower.</p>
+</figure>
+
+<style is:global>
+	.ig { margin: 2.4em 0; padding: 20px 20px 14px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 14px; line-height: 1.45; }
+	.ig-eyebrow { margin-bottom: 16px; font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.ig-card { display: grid; grid-template-columns: minmax(0, 1.5fr) 104px minmax(0, 1fr); align-items: stretch; }
+	.ig-title { margin-bottom: 10px; font-weight: 700; }
+	.ig-box { padding: 14px; border: 1px solid var(--line-strong); border-radius: 8px; }
+	.ig-mem { display: flex; flex-direction: column; gap: 2px; height: 330px; }
+	.ig-part { display: flex; flex-direction: column; justify-content: center; flex-basis: 0; min-height: 0; padding: 0 12px; border-radius: 4px; }
+	.ig-part span { font-size: 12.5px; }
+	.ig-weights { background: #b6d5f8; }
+	.ig-cache { background: #f9dcc2; }
+	.ig-rest { background: #eef1ef; }
+	.ig-pipe { display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 0 8px; font-weight: 600; font-size: 13px; line-height: 1.3; text-align: center; }
+	.ig-pipe i { position: relative; display: block; width: 100%; height: 2px; margin-top: 10px; background: var(--ink); }
+	.ig-pipe i::after { content: ''; position: absolute; right: 0; top: -4px; border: 5px solid transparent; border-right: 0; border-left: 8px solid var(--ink); }
+	.ig-chip { display: flex; flex-direction: column; }
+	.ig-chip p { margin: 14px 0 0; font-size: 13px; color: var(--ink-soft); }
+	.ig-cores { display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px; }
+	.ig-cores i { aspect-ratio: 1; border-radius: 2px; background: #cfe3d9; }
+	.ig-race { margin-top: 20px; }
+	.ig-row { display: grid; grid-template-columns: 112px 1fr 64px; gap: 12px; align-items: center; margin-bottom: 8px; }
+	.ig-row b { display: block; height: 14px; }
+	.ig-row b i { display: block; min-width: 2px; height: 100%; border-radius: 0 4px 4px 0; background: #257de0; }
+	.ig-row em { font-style: normal; font-weight: 600; text-align: right; }
+	.ig-note { margin: 12px 0 0; color: var(--muted); font-size: 13px; }
+	@media (max-width: 640px) {
+		.ig { padding: 14px 12px 10px; }
+		.ig-card { grid-template-columns: 1fr; }
+		.ig-pipe { padding: 10px 0 14px; }
+		.ig-pipe i { width: 2px; height: 26px; margin-top: 6px; }
+		.ig-pipe i::after { right: -4px; top: auto; bottom: 0; border: 5px solid transparent; border-bottom: 0; border-top: 8px solid var(--ink); }
+		.ig-cores { grid-template-columns: repeat(12, 1fr); }
+		.ig-row { grid-template-columns: 96px 1fr 56px; gap: 8px; }
+	}
+</style>

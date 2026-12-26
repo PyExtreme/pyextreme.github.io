@@ -1,0 +1,106 @@
+---
+// Median time to first token for one vLLM server (Qwen3-4B, one L4), 10 repeats per case.
+// "Send all four" replays the measured waits in real time.
+import data from '../../data/blog/gpu-prompt.json';
+
+const prefill = data.prefill as unknown as Record<string, Record<string, [number, number]>>;
+const lengths = ['1024', '2048', '4096', '8192', '16000'];
+const cases = [
+	{ id: 'cold', label: 'New prompt' },
+	{ id: 'repeat', label: 'Same prompt again' },
+	{ id: 'tail_changed', label: 'Last 64 tokens changed' },
+	{ id: 'first_changed', label: 'First token changed' },
+];
+const start = '16000';
+const num = (v: number) => v.toLocaleString('en-US');
+---
+
+<figure class="pw theme-light" data-prompt-wait>
+	<figcaption class="pw-head">
+		<span class="pw-eyebrow">Interactive · measured on one NVIDIA L4</span>
+		<div class="pw-controls">
+			<div class="pw-seg" role="group" aria-label="Prompt length in tokens">
+				{lengths.map((n) => <button type="button" data-len={n} aria-pressed={n === start ? 'true' : 'false'}>{num(+n)}</button>)}
+			</div>
+			<button type="button" class="pw-send" data-send>Send all four</button>
+		</div>
+	</figcaption>
+	<div class="pw-rows">
+		{cases.map((c) => {
+			const [ms, cached] = prefill[start][c.id];
+			return (
+				<div class="pw-row" data-case={c.id}>
+					<span class="pw-name">{c.label}</span>
+					<span class="pw-track"><i style={`width:${(100 * ms) / prefill[start].cold[0]}%`}></i></span>
+					<span class="pw-ms">{num(Math.round(ms))} ms</span>
+					<span class="pw-cache">{num(cached)} of {num(+start)} tokens from cache</span>
+				</div>
+			);
+		})}
+	</div>
+	<p class="pw-note">Time until the first token of the answer, median of 10 runs. The button plays the waits at real speed.</p>
+	<script type="application/json" data-pw-data set:html={JSON.stringify(prefill)} />
+</figure>
+
+<style is:global>
+	.pw { margin: 2.4em 0; padding: 20px 20px 14px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 15px; line-height: 1.5; }
+	.pw-head { display: grid; gap: 12px; margin-bottom: 18px; }
+	.pw-eyebrow { font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.pw-controls { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+	.pw-seg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--line-strong); border-radius: 8px; overflow: hidden; }
+	.pw button { font: 500 12px/1.2 var(--font-mono); padding: 8px 12px; border: 0; background: transparent; color: var(--ink-soft); cursor: pointer; }
+	.pw-seg button + button { border-left: 1px solid var(--line-strong); }
+	.pw-seg button[aria-pressed='true'], .pw .pw-send { background: var(--ink); color: var(--paper); }
+	.pw .pw-send { border-radius: 8px; }
+	.pw-row { display: grid; grid-template-columns: 172px 1fr 76px; gap: 0 14px; align-items: center; margin-bottom: 14px; }
+	.pw-name { font-size: 14px; font-weight: 600; }
+	.pw-track { display: block; height: 16px; }
+	.pw-track i { display: block; min-width: 3px; height: 100%; border-radius: 0 4px 4px 0; background: #257de0; }
+	.pw-ms { font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+	.pw-cache { grid-column: 2 / -1; color: var(--muted); font-size: 12.5px; }
+	.pw-note { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+	@media (max-width: 640px) {
+		.pw { padding: 14px 12px 10px; }
+		.pw-row { grid-template-columns: 1fr 76px; }
+		.pw-track { grid-column: 1 / -1; grid-row: 2; }
+		.pw-cache { grid-column: 1 / -1; }
+	}
+</style>
+
+<script>
+	for (const fig of document.querySelectorAll<HTMLElement>('[data-prompt-wait]')) {
+		const data = JSON.parse(fig.querySelector('[data-pw-data]')!.textContent!) as Record<string, Record<string, [number, number]>>;
+		const rows = [...fig.querySelectorAll<HTMLElement>('[data-case]')];
+		const buttons = fig.querySelectorAll<HTMLButtonElement>('[data-len]');
+		let len = '16000';
+		let frame = 0;
+		const draw = (elapsed = Infinity) => {
+			for (const row of rows) {
+				const [ms, cached] = data[len][row.dataset.case!];
+				const now = Math.min(elapsed, ms);
+				row.querySelector<HTMLElement>('.pw-track i')!.style.width = `${(100 * now) / data[len].cold[0]}%`;
+				row.querySelector('.pw-ms')!.textContent = `${Math.round(now).toLocaleString('en-US')} ms`;
+				row.querySelector('.pw-cache')!.textContent = `${cached.toLocaleString('en-US')} of ${(+len).toLocaleString('en-US')} tokens from cache`;
+			}
+		};
+		buttons.forEach((b) =>
+			b.addEventListener('click', () => {
+				cancelAnimationFrame(frame);
+				len = b.dataset.len!;
+				buttons.forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+				draw();
+			}),
+		);
+		fig.querySelector('[data-send]')!.addEventListener('click', () => {
+			cancelAnimationFrame(frame);
+			const t0 = performance.now();
+			const longest = Math.max(...Object.values(data[len]).map((v) => v[0]));
+			const step = (t: number) => {
+				const elapsed = Math.max(0, t - t0);
+				draw(elapsed);
+				if (elapsed < longest) frame = requestAnimationFrame(step);
+			};
+			frame = requestAnimationFrame(step);
+		});
+	}
+</script>

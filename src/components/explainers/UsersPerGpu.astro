@@ -1,0 +1,66 @@
+---
+// One L4 serving 1 to 128 users at once: 1,000-token prompts, 200-token answers.
+import data from '../../data/blog/gpu-prompt.json';
+
+const load = data.load;
+const panels = [
+	{ label: 'Whole GPU, tokens per second', get: (r: (typeof load)[number]) => r.tokens_per_s, max: 500, ticks: [0, 250, 500], show: [0, 6, 7], unit: ' tokens/s' },
+	{ label: 'Each user, tokens per second', get: (r: (typeof load)[number]) => Math.round(1000 / r.tpot_p50_ms), max: 32, ticks: [0, 15, 30], show: [0, 6, 7], unit: ' tokens/s' },
+	{ label: 'Wait for the first token, seconds', get: (r: (typeof load)[number]) => r.ttft_p50_ms / 1000, max: 32, ticks: [0, 15, 30], show: [0, 6, 7], unit: ' s' },
+];
+const W = 230, X0 = 28, Y0 = 18, Y1 = 140, STEP = (W - X0) / load.length;
+const fmt = (v: number) => (v < 10 && v % 1 ? v.toFixed(1) : String(Math.round(v)));
+---
+
+<figure class="upg theme-light">
+	<figcaption class="upg-eyebrow">Measured · 1 to 128 users on one L4, medians</figcaption>
+	<div class="upg-grid">
+		{panels.map((p) => {
+			const sy = (v: number) => Y1 - (v / p.max) * (Y1 - Y0);
+			return (
+				<div>
+					<div class="upg-title">{p.label}</div>
+					<svg viewBox={`0 0 ${W} 178`} role="img" aria-label={`${p.label}: ${load.map((r) => `${fmt(p.get(r))} at ${r.concurrency} users`).join(', ')}`}>
+						{p.ticks.map((t) => (
+							<g>
+								<line x1={X0} x2={W} y1={sy(t)} y2={sy(t)} class="upg-line" />
+								<text x={X0 - 5} y={sy(t) + 3.5} text-anchor="end" class="upg-tick">{t}</text>
+							</g>
+						))}
+						{load.map((r, i) => {
+							const h = Math.max(1.5, Y1 - sy(p.get(r)));
+							const x = X0 + i * STEP + (STEP - 15) / 2;
+							const c = Math.min(4, h);
+							return (
+								<g>
+									<title>{`${r.concurrency} users: ${fmt(p.get(r))}${p.unit}`}</title>
+									<rect x={X0 + i * STEP} y={Y0} width={STEP} height={Y1 - Y0} fill="transparent" />
+									<path d={`M${x} ${Y1}v${-(h - c)}q0 ${-c} ${c} ${-c}h${15 - 2 * c}q${c} 0 ${c} ${c}v${h - c}z`} fill="#257de0" />
+									{p.show.includes(i) && <text x={x + 7.5} y={Y1 - h - 5} text-anchor="middle" class="upg-val">{fmt(p.get(r))}</text>}
+									<text x={x + 7.5} y={Y1 + 14} text-anchor="middle" class="upg-tick">{r.concurrency}</text>
+								</g>
+							);
+						})}
+						<text x={(X0 + W) / 2} y="172" text-anchor="middle" class="upg-tick">users at once</text>
+					</svg>
+				</div>
+			);
+		})}
+	</div>
+</figure>
+
+<style is:global>
+	.upg { margin: 2.4em 0; padding: 20px 20px 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); }
+	.upg-eyebrow { margin-bottom: 14px; font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.upg-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; }
+	.upg-title { min-height: 2.7em; font-size: 13px; font-weight: 700; line-height: 1.35; }
+	.upg svg { display: block; width: 100%; height: auto; }
+	.upg-line { stroke: #e6eae8; stroke-width: 1; }
+	.upg-tick { fill: var(--muted); font: 400 10px var(--font-mono); }
+	.upg-val { fill: var(--ink); font: 600 11px var(--font-sans); }
+	@media (max-width: 640px) {
+		.upg { padding: 14px 12px 8px; }
+		.upg-grid { grid-template-columns: 1fr; }
+		.upg-title { min-height: 0; }
+	}
+</style>

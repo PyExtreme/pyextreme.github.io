@@ -1,0 +1,275 @@
+---
+title: "One changed token, 58 times the wait: what a GPU does with your prompt"
+description: "How a GPU runs an LLM, explained with one rented card and real timings. Repeating a 16,000-token prompt took 64 ms instead of 3.7 seconds. Changing its first token brought the whole wait back."
+lede: "Part 1 of a series on running LLMs on GPUs. I rented one card, ran one vLLM server and timed what happens to a prompt: what gets computed, what gets remembered, what a token costs, and how one user's prompt slows down everybody else."
+date: "2026-12-26"
+tags:
+  - "LLM inference"
+  - "GPU basics"
+  - "KV cache"
+  - "Prefix caching"
+  - "vLLM"
+  - "Batching"
+prerequisites: "You have called an LLM API. Nothing about GPUs."
+---
+
+import PromptWait from '../../components/explainers/PromptWait.astro';
+import InsideGpu from '../../components/explainers/InsideGpu.astro';
+import PrefixChain from '../../components/explainers/PrefixChain.astro';
+import StepCost from '../../components/explainers/StepCost.astro';
+import UsersPerGpu from '../../components/explainers/UsersPerGpu.astro';
+import StreamStutter from '../../components/explainers/StreamStutter.astro';
+
+You send a long prompt and wait almost four seconds for the first word. You send it again and the answer starts at once. Then you change one token at the top, and the four seconds are back.
+
+Why? Pick a length and press the button. The waits play at the speed I measured.
+
+<PromptWait />
+
+The second and fourth prompts differ by one token out of 16,000. A timestamp at the top of a system prompt does exactly this, on every request.
+
+**What I found**
+
+- A new 16,000-token prompt took **3.7 seconds** to get its first token. Sent again, it took **64 ms**. With only the first token changed, it took 3.7 seconds again.
+- For one user, the GPU spends most of its time **reading memory**. The calculations take a tiny part of it.
+- That makes sharing cheap. With 64 users, a million written tokens cost **$0.44**. With one user they cost $7.33.
+- At 128 users the memory ran out. Total speed fell, and the typical wait for a first token was **30 seconds**.
+- One new long prompt cut four other users from 29 tokens a second to under 3, for almost four seconds.
+
+## Before you start
+
+- **Token**: a piece of text, often a short word or part of one. Models read and write tokens. You can [see your own text split up](https://platform.openai.com/tokenizer).
+- **Weights**: the billions of numbers that make up the model. They are loaded once and never change while it runs.
+- **Time to first token (TTFT)**: how long you look at an empty screen.
+- **Time per output token**: how fast the text appears after that.
+
+If you want a broader introduction first, [Token by Token](https://shubhamtatvamasi.com/llm-inference/) is a visual course and [ngrok's vLLM post](https://ngrok.com/blog/vllm) is the friendliest single read I found.
+
+### The setup
+
+| | |
+|---|---|
+| GPU | one NVIDIA L4, 24 GB, an AWS spot instance |
+| Model | Qwen3-4B in bf16 (2 bytes per number) |
+| Server | vLLM 0.36.0, close to default settings |
+| Prompts | random tokens, which gives exact lengths and no accidental cache hits |
+| Client | on the same machine, which keeps network time out of the numbers |
+
+It took about 40 minutes and 50 cents. I wrote down what I expected before renting anything, and those guesses are near the end.
+
+## What is inside the card
+
+A GPU has two parts that matter here. The **memory** holds the model. The **chip** does the calculations. Between them is a pipe with a fixed width, and everything the chip works on has to come through it.
+
+<InsideGpu />
+
+To write one token, the chip needs every weight in the model once. That is about 8 GB through a pipe that carries 300 GB a second, or 27 ms. The calculations need about 0.07 ms.
+
+The chip could do 400 times more work in the time it spends waiting for the pipe. Almost everything an LLM server does is an attempt to use that spare time.
+
+## A request is two different jobs
+
+**Prefill** reads your prompt. All the tokens are already there, and the GPU can work on thousands of them for one trip through the weights. This is the kind of work it's good at. A 2,048-token prompt took 315 ms, which is about 6,500 tokens a second.
+
+**Decode** writes the answer. Each new token depends on the one before it, and every one of them needs its own trip. With one user I got 33.8 ms per token, or about 29 a second.
+
+The same card reads your text over 200 times faster than it writes back. That is one reason output tokens usually cost more than input tokens on an API price list.
+
+It also tells you where a wait comes from. TTFT is mostly prefill, plus any time spent in a queue. The speed of the text after that is decode.
+
+## What the server remembers
+
+While reading a prompt, every layer of the model works out two lists of numbers for each token, called a **key** and a **value**. Later tokens look back at them. Working them out again for every new token would be hopeless, and the server keeps them in GPU memory. That is the **KV cache**, the orange part of the picture above.
+
+You can work out its size from the model's [config file](https://huggingface.co/Qwen/Qwen3-4B/blob/main/config.json). For Qwen3-4B:
+
+```text
+36 layers × 8 heads × 128 numbers × 2 (key and value) × 2 bytes = 147 KB per token
+```
+
+A 16,000-token prompt takes 2.4 GB. The whole cache on this card holds 87,040 tokens, shared by everyone. Keep that number in mind.
+
+vLLM doesn't throw the cache away when a request ends. If the next prompt starts with the same text, the saved part is used again. This is **prefix caching**, and it's on by default.
+
+## Why the first token matters so much
+
+vLLM cuts a prompt into blocks of 64 tokens and gives each block a fingerprint. (Many older explanations say 16. The default is 64 in the version I used.) A block's fingerprint covers its own tokens **and the fingerprint of the block before it**:
+
+```text
+block 1 = hash(tokens 1 to 64)
+block 2 = hash(block 1, tokens 65 to 128)
+block 3 = hash(block 2, tokens 129 to 192)
+```
+
+It has to work this way. The keys and values for a token depend on everything before it, and the same sentence after a different beginning gets different ones.
+
+Break the chain yourself:
+
+<PrefixChain />
+
+And this is what it costs on the real server:
+
+| 16,000-token prompt | from cache | time to first token |
+|---|---|---|
+| new | 0 | 3,701 ms |
+| sent again | 15,936 | 64 ms |
+| last 64 tokens changed | 15,936 | 61 ms |
+| first token changed | 0 | 3,690 ms |
+
+Even an identical prompt computes its last block again, because the model must process at least one token to produce an answer.
+
+### What to do about it
+
+Put the text that never changes first and the text that always changes last.
+
+```python
+# every request starts differently, nothing is reused
+prompt = f"Today is {now}. User: {user_id}\n{SYSTEM_RULES}\n{TOOLS}\n{question}"
+
+# the rules and tools are reused, only the end is computed
+prompt = f"{SYSTEM_RULES}\n{TOOLS}\nToday is {now}. User: {user_id}\n{question}"
+```
+
+Three other things break the chain without anyone noticing: a tool list whose order changes between requests, JSON written with unstable key order, and a chat history that gets edited or trimmed at the start.
+
+Then check it. Many APIs report how much of your prompt came from the cache:
+
+```python
+r = client.chat.completions.create(model=MODEL, messages=messages)
+print(r.usage.prompt_tokens, r.usage.prompt_tokens_details.cached_tokens)
+```
+
+On your own vLLM server, start it with `--enable-prompt-tokens-details` to get that field. Send the same long prompt twice. If the second call says 0, something near the top is changing.
+
+This matters most for agents. An agent sends its whole history again at every step, and with a clean prefix it pays only for the new part.
+
+## Many users, one GPU
+
+Back to the pipe. If the server writes one token for each of 32 users in the same step, it still reads the weights only once. That is **batching**, and it's how the spare time gets used.
+
+Each extra user adds two small costs. The GPU reads that user's cache, and it processes their tokens (the one being written, plus their share of new prompts coming in). I worked both out from the pipe speed and the prefill test, then compared the sum with what I measured:
+
+<StepCost />
+
+The first 32 ms are paid once, whoever is there. Each user then adds about **1.4 ms**. That one line of arithmetic lands within 6% of the measured time at every level up to 64 users. I worked it out after the run, which makes it an explanation and not a prediction.
+
+It's also why the shared card is slower for you and much cheaper overall. At 32 users the text appears 2.3 times slower than when you're alone, and the GPU writes 13.5 times more of it.
+
+<UsersPerGpu />
+
+Each user sent a new 1,000-token prompt, read a 200-token answer and immediately sent another. The instance cost about $0.77 an hour that day, which gives the last column:
+
+| users | whole GPU, tokens/s | median TTFT | cache used | cost per million written tokens |
+|---|---|---|---|---|
+| 1 | 29 | 0.17 s | 1% | $7.33 |
+| 8 | 179 | 0.78 s | 11% | $1.19 |
+| 32 | 392 | 1.04 s | 45% | $0.54 |
+| 64 | 484 | 1.57 s | 90% | **$0.44** |
+| 128 | 460 | 29.7 s | 100% | $0.46 |
+
+Same card, same model, and the price moves by 16 times depending on how busy it is. An idle GPU is the expensive kind. I'll run this same workload in later parts and add a row for each change.
+
+### When the memory runs out
+
+A finished request holds 1,200 tokens. The cache has room for about 72 of those. With 128 users the rest wait in line, and that's the 30 seconds.
+
+It gets worse than waiting. vLLM starts a request when its prompt fits, and up to 82 were running at once. Then their answers grew, and there was no room left to grow into. vLLM dropped a running request's cache and computed it again later. That happened 67 times. It's why 128 users got **less** total output than 64.
+
+## One long prompt slows everyone
+
+Prefill and decode share the chip. What happens to people reading an answer when somebody else sends 16,000 tokens?
+
+<StreamStutter />
+
+vLLM doesn't run the long prompt in one go. Each step has a token budget, 2,048 in this run, shared between running answers and new prompts. My long prompt needed 8 steps, and the four users got one token per step. A step normally takes 35 ms here. These took between 325 and 605 ms, growing as each piece had more earlier text to look back at.
+
+For almost four seconds, four people watched their text crawl because of somebody they will never meet.
+
+Now switch the figure to "Already cached". The same 16,000 tokens cause a single 59 ms pause. Prompt caching is usually sold as a saving for the person who sent the prompt. It helps everyone else on that GPU too.
+
+The other switch is a setting, `--max-num-batched-tokens`. With 512 per step the longest pause fell from 605 to 195 ms. The long prompt then took 4.8 seconds instead of 3.9. You are choosing who waits.
+
+## When your server is slow
+
+This is the table I would want next to me on a bad day. The metrics are on vLLM's `/metrics` page, where their names start with `vllm:`.
+
+| What you see | Likely cause | Where to look | What to try |
+|---|---|---|---|
+| Slow first token, empty queue | the prompt is being computed from scratch | `cached_tokens` in the response | move changing text to the end |
+| Slow first token, long queue | the cache is full | `num_requests_waiting`, `kv_cache_usage_perc` | shorter prompts, fewer users per GPU |
+| Text stops and starts | somebody else's long prompt | time between tokens | a cached prefix, or a smaller `--max-num-batched-tokens` |
+| More users, less total output | answers are being dropped and recomputed | `num_preemptions_total` | a lower `--max-num-seqs`, which I haven't measured yet |
+
+## How do you empty the cache?
+
+To time a cold prompt twice, the server has to forget it in between. vLLM has a developer endpoint for that, `POST /reset_prefix_cache`. While requests are running it gives you two choices: it refuses, or it stops every one of them and makes them start over.
+
+Somebody hit this while [studying how a server recovers](https://github.com/vllm-project/vllm/issues/64853) after losing its cache. On a busy server the reset almost never went through, and forcing it changed the very thing they were timing.
+
+I opened [a pull request](https://github.com/vllm-project/vllm/pull/64865) that adds a third choice, and it's still waiting for review. The fix is small because the cache is really two things: the numbers in GPU memory, and a lookup table from fingerprint to block. Only the table has to be emptied. Running requests keep their numbers and carry on, and new ones find nothing to reuse. I wrote up [the details and a simulator](/open-source/vllm-64853/).
+
+My benchmark gets around the problem by using fresh random tokens for every cold prompt.
+
+## What I got right and wrong
+
+| I expected | I measured |
+|---|---|
+| about 33 ms per token for one user | 33.8 ms |
+| 147 KB of cache per token | 147 KB |
+| room for about 65 requests | about 72 |
+| a repeated prompt more than 20 times faster | 58 times |
+| no saving when the first token changes | none |
+| over 10 times the output with 32 users, each under 3 times slower | 13.5 times, 2.3 times slower |
+| a long prompt makes other users stutter until it's done | yes, for 3.9 seconds |
+| no visible pause when that prompt is cached | **one 59 ms pause** |
+| a smaller token budget means shorter pauses and a slower long prompt | 195 ms, and 4.8 seconds |
+
+The bigger miss isn't in the table. I had no prediction at all for total output going *down* once memory filled up, and that is the result I would show somebody running a server.
+
+## Try it
+
+You need an NVIDIA card with 24 GB. An L4 on AWS (`g6.2xlarge`) is what I used.
+
+```bash
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install vllm==0.36.0 aiohttp
+
+vllm serve Qwen/Qwen3-4B --max-model-len 20480 \
+  --max-num-batched-tokens 2048 --enable-prompt-tokens-details
+```
+
+Wait for the server to come up (mine took about four minutes). Then, in a second terminal with the same environment:
+
+```bash
+curl -O https://pyextreme.github.io/code/gpu-prompt/bench.py
+curl -O https://pyextreme.github.io/code/gpu-prompt/summarize.py
+
+python bench.py prefill   --out runs/prefill.json     # the four prompts, 3 minutes
+python bench.py load      --out runs/load.json        # 1 to 128 users, 10 minutes
+python bench.py interfere --out runs/interfere.json   # the stutter, 10 minutes
+python summarize.py runs
+```
+
+These are the [two](/code/gpu-prompt/bench.py) [scripts](/code/gpu-prompt/summarize.py) behind every number here. Turn the machine off when you're done. Without a GPU, you can still run the `cached_tokens` check above from a laptop.
+
+## What these numbers don't cover
+
+- One small GPU and one 4B model. A bigger card changes every number here. I expect the shapes to hold, and I haven't checked.
+- The users were a script. They all started together and never paused to think, which is harsher than real traffic.
+- The 1 to 128 user test ran once per level, with 12 to 512 requests each. The other tests ran 10 times. For the 16,000-token prompts, the slowest and fastest of the ten were within 4% of each other.
+- The costs use one spot price on one day, and count only the hours the GPU is busy.
+
+## Next
+
+I ran out of memory at about 72 users. Can I make room for more?
+
+The model takes 7.6 GiB of the card. There are smaller versions of the same model, and every gigabyte they save becomes cache. Part 2 measures how many more users that buys, and what it does to the answers.
+
+## Read next
+
+- [Inside vLLM](https://www.aleksagordic.com/blog/vllm) by Aleksa Gordic walks through the engine code, as it was in August 2025.
+- [vLLM 101](https://aiengineeringfromscratch.com/manual-vllm-101) is a long practical manual, measured on the same GPU as this post.
+- [zero-to-sglang](https://github.com/datawhalechina/zero-to-sglang) has you build a small engine yourself, using SGLang, the other big open-source server.
+- The [PagedAttention paper](https://arxiv.org/abs/2309.06180) is where vLLM started.
+- [Sarathi-Serve](https://arxiv.org/abs/2403.02310) is the paper on splitting long prompts into steps, which is the last experiment here.
+- [LLM Serving Explorer](https://github.com/dbtmpl/llm-serving-explorer) is a simulator that lets you watch a scheduler work.
