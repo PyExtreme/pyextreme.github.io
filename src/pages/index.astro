@@ -21,6 +21,11 @@ const stats = [
 	{ icon: 'trend', value: '33%', label: 'Lower LLM costs' },
 	{ icon: 'branch', value: upstream.total, label: 'Open-source contributions' },
 ] as const;
+
+const profiles = [
+	{ icon: 'github', label: 'GitHub', href: site.github },
+	{ icon: 'linkedin', label: 'LinkedIn', href: site.linkedin },
+].map(profile => ({ ...profile, handle: profile.href.split('/').pop() })) as { icon: 'github' | 'linkedin'; label: string; href: string; handle: string }[];
 ---
 
 <BaseLayout>
@@ -39,9 +44,18 @@ const stats = [
 				<div class="hero-actions">
 					<a class="btn btn-primary" href="#work">View projects <Icon name="arrow" size={17} /></a>
 					<a class="btn" href="/about/#experience">Experience</a>
-					<a class="social" href={site.github} aria-label="GitHub" title="GitHub" target="_blank" rel="me noopener noreferrer"><Icon name="github" size={22} /></a>
-					<a class="social" href={site.linkedin} aria-label="LinkedIn" title="LinkedIn" target="_blank" rel="me noopener noreferrer"><Icon name="linkedin" size={22} /></a>
 				</div>
+				<ul class="profiles">
+					{profiles.map(profile => (
+						<li>
+							<a href={profile.href} target="_blank" rel="me noopener noreferrer">
+								<span class="profile-icon"><Icon name={profile.icon} size={20} /></span>
+								<span class="profile-text"><strong>{profile.label}</strong><span>{profile.handle}</span></span>
+								<Icon name="diagonal" size={14} />
+							</a>
+						</li>
+					))}
+				</ul>
 				<p class="employers">
 					<span>Previously</span>
 					{experience.filter(job => !job.current).map(job => <strong>{job.company}</strong>)}
@@ -153,8 +167,16 @@ const stats = [
 	.hero-description strong { font-weight: 700; color: var(--ink); }
 	.hero-actions { gap: 12px; flex-wrap: wrap; }
 	.hero-actions .btn { min-height: 48px; gap: 12px; }
-	.social { display: grid; place-items: center; width: 36px; height: 42px; }
-	.social:hover { color: var(--green); }
+	.profiles { display: flex; gap: 12px; margin: 16px 0 0; padding: 0; list-style: none; }
+	.profiles a { display: flex; align-items: center; gap: 12px; padding: 8px 14px 8px 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); text-decoration: none; transition: border-color .15s; }
+	.profile-icon { display: grid; flex: none; place-items: center; width: 38px; height: 38px; border-radius: 8px; background: color-mix(in srgb, var(--green) 10%, transparent); color: var(--green); transition: background .15s, color .15s; }
+	.profile-text { display: grid; min-width: 0; line-height: 1.3; }
+	.profile-text strong { font-size: 14px; font-weight: 700; }
+	.profile-text span { color: var(--muted); font-size: 12px; }
+	.profiles a > :global(svg) { flex: none; margin-left: 6px; color: var(--muted); }
+	.profiles a:hover { border-color: var(--green); }
+	.profiles a:hover .profile-icon { background: var(--green); color: var(--paper); }
+	.profiles a:hover > :global(svg) { color: var(--green); }
 	.employers { flex-wrap: wrap; gap: 6px 14px; margin: 28px 0 0; font-size: 14px; color: var(--ink-soft); }
 	.employers span { color: var(--muted); }
 	.employers strong + strong::before { content: '·'; margin-right: 14px; color: var(--line-strong); }
@@ -201,6 +223,10 @@ const stats = [
 	@media (max-width: 520px) {
 		.hero-actions { gap: 6px; }
 		.hero-actions .btn { padding: 12px; min-height: 44px; font-size: 13px; gap: 6px; }
+		.profiles { gap: 8px; }
+		.profiles li { flex: 1; }
+		.profiles a { gap: 10px; padding-right: 10px; }
+		.profiles a > :global(svg) { margin-left: auto; }
 		.employers { gap: 3px 8px; margin-top: 22px; }
 		.employers strong + strong::before { margin-right: 8px; }
 		.employers span { width: 100%; font-size: 12px; }
@@ -214,7 +240,7 @@ const stats = [
 	@media (max-width: 355px) {
 		.hero-actions .btn { padding: 10px 7px; }
 		.hero-actions .btn :global(svg) { display: none; }
-		.social { width: 30px; }
+		.profiles a > :global(svg) { display: none; }
 	}
 
 	.roles { margin: 0; padding: 0; border-top: 1px solid var(--line); list-style: none; }
