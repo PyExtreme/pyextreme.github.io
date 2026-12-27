@@ -1,0 +1,191 @@
+---
+title: "I compiled an agent into a graph, and copying its habits was the mistake"
+description: "I recorded what a small ReAct agent does, turned the predictable steps into a parallel graph, and kept the agent as a fallback. On 300 held-out questions it was 2.5 times faster and 15 F1 points better. One of the most useful steps was one my compiler had first thrown away."
+lede: "An agent asks the model what to do before every step, even when the answer is nearly always the same. This post records those decisions, compiles the predictable ones into code, and measures what each piece is worth. It ran on an 8 GB laptop and cost nothing."
+date: "2026-12-27"
+tags:
+  - "AI agents"
+  - "ReAct"
+  - "Execution graphs"
+  - "Latency"
+  - "Evaluation"
+  - "HotpotQA"
+featured: true
+prerequisites: "What an LLM agent with tools does: think, call a tool, read the result, repeat. The rest is explained as it comes up."
+---
+
+import CompiledTimeline from '../../components/explainers/CompiledTimeline.astro';
+
+**TL;DR**
+
+- I took a **ReAct** agent (one model call per step) and compiled it into a **graph**: plan the searches, run them in parallel, open the top result by rule, answer once. If the graph is unsure, the agent takes over.
+- On 300 test questions it was **2.5 times faster** (6.4 s to 2.5 s) and wrote **85% fewer tokens**. F1 went from 30.9 to 46.2, a gain of **15.3 ± 2.8 points**.
+- My first compiler kept a step only if the agent did it consistently. That rule threw away one of the most useful steps. **Choosing steps by their score on training questions put it back.**
+- Most of the accuracy gain comes from a better program, and a stronger model would leave less to fix.
+- One plain search, one opened page and one model call took **1.0 s** and scored no worse than ReAct. Try that before you build an agent.
+
+Here are four of the test questions. Press play to watch both versions at the speed they really ran.
+
+<CompiledTimeline />
+
+## Where the time goes
+
+The setup is the one from [the self-evolving harness post](/blog/self-evolving-agent-harness/). Each [HotpotQA](https://arxiv.org/abs/1809.09600) question comes with 10 Wikipedia paragraphs, and you usually need two of them. The agent can't see the paragraphs. It can `search`, which returns three titles with one sentence each, or `open` a full paragraph. The score is **F1**, the word overlap with the correct answer, from 0 to 100.
+
+The model is Qwen3-1.7B in 4 bits, running under Ollama on an M1 MacBook with 8 GB of memory.
+
+I ran the agent on 100 training questions and timed every call. It made 3 model calls per question, and those calls took **99.9% of the time**. The tools search 10 paragraphs in memory and finish in about a millisecond.
+
+Inside a call, writing is the slow part. A line fitted through the 918 ReAct calls on the test set gives about 26 ms for each token written. The agent writes 197 tokens per question, which is about 5 of its 6.4 seconds. Most of that text is the `Thought:` line before each action.
+
+That gives two ways to go faster: make fewer calls, and write less in each one.
+
+## Turning traces into symbols
+
+A compiler needs to know which decisions are predictable. I rewrote each step of the 100 recorded runs as a symbol that says where its argument came from:
+
+| Symbol | Meaning |
+|---|---|
+| `S:Q` | A search built only from words in the question |
+| `S:O` | A search that uses something a tool returned |
+| `O:T1` | Open the top result of the last search |
+| `O:T2`, `O:T3` | Open the second or third result |
+| `F` | Finish |
+
+A run now reads like `S:Q O:T1 F`: search from the question, open the top hit, answer. Counting the symbols told me three things.
+
+**Most searches don't need the agent.** 79% used only words from the question. They could all be written before any tool runs.
+
+**The most common run is lazy.** 32 of 100 were `S:Q F`: search once and answer from the snippets. Seven runs made two searches from the question before answering, and those scored 66 against 36 for the lazy ones. Seven is a small sample, but it pointed the right way.
+
+**The agent is bad at opening pages.** It tried 79 times. In 25 of them it asked for a title that doesn't exist, such as `BP1234567890`. When it did open a real page, it was the top hit only 37% of the time.
+
+## The graph
+
+Each node is a model call, a tool call or a plain rule. Everything that is ready runs at the same time.
+
+```text
+question -> plan -+-> search "Rose McGowan" -> open top hit -+-> answer -> check -> done
+                  +-> search "Jawbreaker"   -> open top hit -+               |
+                                                                            v
+                                                       ReAct, with everything found so far
+```
+
+The shape isn't known in advance. The planner might write one search or three, and you can't open a page until the search returns its title. A node is therefore allowed to **expand** into new nodes, and whatever was waiting for it now waits for its children too:
+
+```python
+result = node.fn(inputs)
+if isinstance(result, Expand):
+    for child in result.children:
+        pending[child.id] = child
+    for other in pending.values():
+        if node.id in other.deps:          # was waiting for this node
+            other.deps += [c.id for c in result.children if c.id != other.id]
+```
+
+A node can also raise `Uncertain`. The graph stops and the original ReAct agent takes over, with every search and page so far already in its transcript. It never has to repeat one. Two checks trigger this most often:
+
+- **Unsupported**: fewer than half of the answer's words appear in the evidence.
+- **Stray yes or no**: the answer is "yes" or "no" and the question doesn't start like a yes/no question.
+
+## Copying the agent was the wrong rule
+
+My first compiler looked for habits. If the agent opened one of the top results at least 80% of the time, "open the top results" became a rule. The top three together covered 79.6%. It fell just short, and the compiled graph opened no pages at all.
+
+That graph was already 3.3 times faster than ReAct on 100 validation questions. Then I ignored the compiler and told it to open the top hit anyway. The score went from 39.3 to 43.2. That is only about one standard error, but it was the opposite of what the habits predicted.
+
+The agent's page choices were scattered because they were mostly bad. I was asking "does the agent do this reliably?" when the question that matters is "does the answer get better if we do this?"
+
+So I replaced the rule. Each option now runs on the training questions, and I keep the **fastest one whose score is within one standard error of the best**:
+
+| Pages opened per search | F1 on training questions | Seconds |
+|---|---|---|
+| 0 (what the habits said) | 34.8 | 2.85 |
+| **1** | **47.0** | **2.65** |
+| 2 | 46.7 | 3.38 |
+| 3 | 44.7 | 3.82 |
+
+Opening one page is more accurate and also faster than opening none. Without a page, the answer fails the check more often and falls back to the slow agent.
+
+**Use traces to find what can be compiled. Use scores to decide what should be.**
+
+## The result
+
+I ran the test set once, with the program picked on the training questions:
+
+| 300 test questions | ReAct | Compiled |
+|---|---|---|
+| F1 | 30.9 | **46.2** |
+| Exact match | 22.7% | **36.3%** |
+| Seconds per question | 6.36 | **2.50** |
+| Slowest 5% take at least | 11.0 s | 5.0 s |
+| Model calls | 3.06 | 2.16 |
+| Tokens read | 1,231 | 880 |
+| Tokens written | 197 | **29** |
+
+The F1 gain is 15.3 points with a standard error of 2.8, comparing the same questions. The graph did better on 92 questions, worse on 38 and the same on 170. ReAct was faster on 10 of the 300.
+
+Real tools are slower than mine. With 300 ms added to each tool call, the gap is 7.3 s against 3.2 s, or 2.3 times.
+
+The reason for the accuracy gain is easy to see in the logs. ReAct opened both of the paragraphs it needed on **4%** of the questions. The graph did on **34%**.
+
+## What each part is worth
+
+I turned off one part at a time on the 100 validation questions. The full program scores 43.2 there and takes 2.40 s. ReAct scores 32.0 and takes 6.93 s.
+
+| Turned off | F1 | Seconds | What it tells me |
+|---|---|---|---|
+| Planner | 36.7 | 1.04 | It costs 1.4 s and seems to buy most of the accuracy (6.5 ± 5.1 points) |
+| Parallel tools, at 300 ms each | 43.2 | 3.63, up from 2.97 | Saves 0.7 s when tools are slow, nothing when they are instant |
+| The checks | 43.2 | 2.24 | Changed no score here |
+| The fallback | 43.2 | 2.28 | Rescued nothing here |
+
+**Look at the first row again.** Without the planner, the program searches for the whole question, opens the top hit and answers. That is one model call for 9 questions in 10. It takes 1.04 s against 6.93 for ReAct and scores 4.8 ± 4.8 points higher. That version belongs at the start of a project like this.
+
+The last two rows look like dead weight. But only 7 validation questions fell back, which is too few to judge. On the test set, 31 did. The graph's own answers to those scored 4 and the agent's scored 27. That adds about 2.4 points overall, and each of those questions takes about 5 seconds.
+
+**A safety net needs a bigger test than the main path**, because it is only used on a few questions.
+
+## What it still can't do
+
+**It can't take a second hop.** Some questions need one page to learn what to search for next. The answer step is allowed to ask for one more search. In 300 test questions it never did. I also tried a separate step that only looks for a missing link. It asked for a search on 9 of 100 training questions, didn't change any of their scores, and added 1.7 seconds to every question.
+
+Arataca, in the figure above, is one of these. The graph finds the town and not the state it belongs to, and the fallback has to do the rest.
+
+**The checks don't catch a wrong answer that sounds right.** In the Critters 3 question, the graph answers "Leonardo DiCaprio" when asked for the role he played. His name is in the evidence, and the check passes it.
+
+**The planner copies its own example.** The prompt shows a sample question about a magazine called *First for Women*. On 8 of the 300 test questions, the planner added it to the search list. A small model can treat an example as content.
+
+## Mistakes worth skipping
+
+**A format hint became the answer.** My first answer prompt said `Answer: <a name, date, number, or yes/no>`. The model answered yes or no to 69 of 100 questions, and F1 fell to 12. Moving the hint out of the template and into a sentence fixed it. A small model fills in a template with whatever the template says.
+
+**A shared cache made later options look faster.** Every option in the table above starts with the same planner call. With one cache for all of them, only the first pays for it. I gave each option its own.
+
+**Two options differed in more than one way.** In my first test of the separate second-hop step, its answer prompt also allowed "UNKNOWN", and the other option's didn't. The model used it 26 times. I fixed the prompt and ran it again.
+
+## Should you do this?
+
+Start with your traces. If most of the time goes to the model deciding things you could have guessed, there is something to compile. Then:
+
+1. **Build the one-call version first.** Search, open the top hit, answer. Everything else has to beat it.
+2. **Plan the searches in one call** when most of them use only the question.
+3. **Pick rules by score**, on questions you won't use for the final test.
+4. **Keep the agent as a fallback**, and pass it what you already found.
+5. **Run tools in parallel** if they are slow. It never changed a score.
+
+If your agent's next step really does depend on the last result, most of this won't help. That is what the agent is for.
+
+## What these numbers don't cover
+
+- **One small model.** Much of the gain comes from fixing what a 1.7B model does badly. I expect a stronger one to gain less accuracy. I haven't tested that.
+- **ReAct wasn't tuned.** The graph got better rules and better prompts. The agent kept its starting prompt. A ReAct agent whose search also returned the top page might close some of the gap.
+- **A weaker setup than my last post.** The same agent scored 40.2 on these test questions with the 16-bit model under vLLM. Here it scores 30.9.
+- **I tuned prompts on the validation questions.** Treat those scores as a guide. The test set was only scored at the end.
+- **Ten paragraphs is a tiny search problem.** The top hit is less likely to be the right page in a real index.
+
+## Where this comes from
+
+[ReWOO](https://arxiv.org/abs/2305.18323) writes the whole plan before any tool runs. My planner is a small version of that idea, used where the traces said it was safe. [LLMCompiler](https://arxiv.org/abs/2312.04511) plans a graph of tool calls for each question and runs them in parallel. My graph has one fixed shape, learned from traces, and hands over to the agent instead of planning again. [DSPy](https://arxiv.org/abs/2310.03714) also compiles model programs, but it tunes the prompts inside a fixed program. I kept the prompts fixed and changed the program.
+
+[ReAct](https://arxiv.org/abs/2210.03629) is still the best place to start if you have never written an agent loop.

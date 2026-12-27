@@ -1,0 +1,198 @@
+---
+// Four real test questions, answered by ReAct and by the compiled graph (Qwen3-1.7B, tools slowed to 300 ms).
+import raw from '../../data/blog/compiled-timelines.json';
+
+type Ev = { k: string; n: string; s: number; e: number; i?: number; o?: number; r?: string; a?: string; c?: boolean };
+type Run = { pred: string; f1: number; wall: number; path: string; reason: string | null; ev: Ev[] };
+type Item = { q: string; gold: string; react: Run; graph: Run };
+const items = raw as Item[];
+
+const tabs = ['Rose McGowan', 'Macworld', 'Arataca', 'Critters 3'];
+const notes = [
+	'ReAct searches for Rose McGowan, forgets that it did, and searches again. It never opens her page, which names the show.',
+	'ReAct searches once, for both magazines together, and answers from the snippets. The graph looks up each magazine.',
+	'The graph answers “no” to a “which party” question. The check rejects that, and ReAct carries on from the pages already open.',
+	'The graph loses this one. It finds the right producer and gives his name instead of his role. ReAct picks the wrong producer and still lands on the right role.',
+];
+const lanes = [
+	{ id: 'react', label: 'ReAct' },
+	{ id: 'graph', label: 'Compiled' },
+] as const;
+const nodeName: Record<string, string> = { react: 'Decide the next step', plan: 'Plan the searches', answer0: 'Answer', fallback: 'Fallback: decide the next step' };
+
+const place = (ev: Ev[]) => {
+	const ends: number[] = [];
+	return ev.map((e) => {
+		if (e.k === 'llm') return { ...e, row: -1 };
+		let row = ends.findIndex((end) => end <= e.s + 0.002);
+		if (row < 0) row = ends.length;
+		ends[row] = e.e;
+		return { ...e, row };
+	});
+};
+const rowsOf = (ev: { row: number }[]) => Math.max(1, ...ev.map((e) => e.row + 1));
+const secs = (v: number) => `${v.toFixed(1)} s`;
+const head = (e: Ev) =>
+	e.k === 'llm' ? `Model call, ${secs(e.e - e.s)}. ${nodeName[e.n]}. Read ${e.i} tokens, wrote ${e.o}.` : `Tool call, ${e.c ? 'reused from earlier' : secs(e.e - e.s)}.`;
+const body = (e: Ev) => (e.k === 'llm' ? e.r! : `${e.n}[${e.a}]`);
+---
+
+<figure class="ctl theme-light" data-ctl>
+	<figcaption class="ctl-eyebrow">Interactive · four real questions, recorded on a laptop</figcaption>
+	<div class="ctl-controls">
+		<div class="ctl-seg" role="group" aria-label="Question">
+			{tabs.map((t, n) => <button type="button" data-tab={n} aria-pressed={n === 0 ? 'true' : 'false'}>{t}</button>)}
+		</div>
+		<button type="button" class="ctl-play" data-play>Play at real speed</button>
+	</div>
+	{items.map((it, n) => {
+		const max = Math.max(it.react.wall, it.graph.wall);
+		return (
+			<div data-panel={n} data-max={max} hidden={n !== 0}>
+				<p class="ctl-q">{it.q} <span>Correct answer: {it.gold}</span></p>
+				{lanes.map((l) => {
+					const run = it[l.id];
+					const ev = place(run.ev);
+					const rows = rowsOf(ev);
+					return (
+						<div class="ctl-lane" data-wall={run.wall}>
+							<div class="ctl-lane-head">
+								<b>{l.label}</b>
+								<span class="ctl-time" data-time>{secs(run.wall)}</span>
+							</div>
+							<div class="ctl-track" style={`height:${Math.max(30, rows * 20)}px`} data-track>
+								{ev.map((e) => (
+									<button
+										type="button"
+										tabindex="-1"
+										class={`ctl-bar ${e.k}${e.c ? ' reused' : ''}`}
+										style={`left:${(100 * e.s) / max}%;width:${(100 * (e.e - e.s)) / max}%;${e.row < 0 ? 'top:0;height:100%' : `top:${(100 * e.row) / rows}%;height:${100 / rows}%`}`}
+										data-head={head(e)}
+										data-body={body(e)}
+										aria-label={`${l.label}. ${head(e)} ${body(e)}`}
+									/>
+								))}
+							</div>
+							<p class="ctl-ans" data-ans><i class={run.f1 === 1 ? 'ok' : 'no'} aria-hidden="true">{run.f1 === 1 ? '✓' : '×'}</i>{run.f1 === 1 ? 'Right' : 'Wrong'}: {run.pred}</p>
+						</div>
+					);
+				})}
+				<p class="ctl-why">{notes[n]}</p>
+			</div>
+		);
+	})}
+	<div class="ctl-legend"><span><i class="llm"></i>model call</span><span><i class="tool"></i>tool call (300 ms)</span></div>
+	<div class="ctl-read" data-read aria-live="polite">Hover, tap or use the arrow keys on a bar to see what the model wrote.</div>
+</figure>
+
+<style is:global>
+	.ctl { margin: 2.4em 0; padding: 20px 20px 16px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 15px; line-height: 1.5; }
+	.ctl-eyebrow { display: block; margin-bottom: 10px; font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.ctl-controls { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
+	.ctl-seg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--line-strong); border-radius: 8px; overflow: hidden; }
+	.ctl-seg button, .ctl-play { padding: 8px 12px; border: 0; background: transparent; color: var(--ink-soft); font: 500 13px/1.2 var(--font-sans); cursor: pointer; }
+	.ctl-seg button + button { border-left: 1px solid var(--line-strong); }
+	.ctl-seg button[aria-pressed='true'], .ctl .ctl-play { background: var(--ink); color: var(--paper); }
+	.ctl .ctl-play { border-radius: 8px; }
+	.ctl .ctl-q { margin: 0 0 14px; font-weight: 600; line-height: 1.45; }
+	.ctl-q span { display: block; color: var(--muted); font-size: 13px; font-weight: 400; }
+	.ctl-lane { margin-bottom: 16px; }
+	.ctl-lane-head { display: flex; justify-content: space-between; margin-bottom: 4px; font-size: 14px; }
+	.ctl-time { font-weight: 600; font-variant-numeric: tabular-nums; }
+	.ctl-track { position: relative; border-radius: 4px; background: #f3f6f5; }
+	.ctl-bar { position: absolute; min-width: 4px; padding: 0; border: 1px solid #fff; border-radius: 3px; cursor: pointer; }
+	.ctl .llm { background: #257de0; }
+	.ctl .tool { background: #f47230; }
+	.ctl .reused { z-index: 1; background: #fff; border: 2px solid #f47230; }
+	.ctl-bar:focus-visible, .ctl-bar.on { z-index: 1; outline: 2px solid var(--ink); outline-offset: 1px; }
+	.ctl .ctl-ans { margin: 5px 0 0; font-size: 13.5px; overflow-wrap: anywhere; }
+	.ctl-ans i { display: inline-grid; place-items: center; width: 16px; height: 16px; margin-right: 6px; border-radius: 3px; color: #fff; font: 700 11px/1 var(--font-sans); }
+	.ctl-ans .ok { background: #1d7a4f; }
+	.ctl-ans .no { background: #b3372b; }
+	.ctl .ctl-why { margin: 0 0 12px; color: var(--ink-soft); font-size: 14px; }
+	.ctl-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12.5px; color: var(--ink-soft); }
+	.ctl-legend span { display: inline-flex; align-items: center; gap: 6px; }
+	.ctl-legend i { width: 14px; height: 14px; border-radius: 3px; }
+	.ctl-read { min-height: 104px; margin-top: 12px; padding: 9px 12px; border-radius: 6px; background: #f3f6f5; font-size: 13.5px; }
+	.ctl-read .h { color: var(--muted); }
+	.ctl-read .b { white-space: pre-wrap; overflow-wrap: anywhere; }
+	@media (max-width: 640px) {
+		.ctl { padding: 14px 12px 12px; }
+		.ctl-seg button { padding: 8px 9px; }
+		.ctl-read { min-height: 150px; }
+	}
+</style>
+
+<script>
+	for (const fig of document.querySelectorAll<HTMLElement>('[data-ctl]')) {
+		const read = fig.querySelector<HTMLElement>('[data-read]')!;
+		const hint = read.textContent!;
+		const panels = [...fig.querySelectorAll<HTMLElement>('[data-panel]')];
+		const tabs = [...fig.querySelectorAll<HTMLButtonElement>('[data-tab]')];
+		let current = panels[0];
+		let frame = 0;
+
+		const draw = (panel: HTMLElement, now = Infinity) => {
+			const max = +panel.dataset.max!;
+			for (const lane of panel.querySelectorAll<HTMLElement>('.ctl-lane')) {
+				const wall = +lane.dataset.wall!;
+				const done = now >= wall;
+				lane.querySelector<HTMLElement>('[data-track]')!.style.clipPath = done ? '' : `inset(0 ${100 - (100 * now) / max}% 0 0)`;
+				lane.querySelector('[data-time]')!.textContent = `${Math.min(now, wall).toFixed(1)} s`;
+				lane.querySelector<HTMLElement>('[data-ans]')!.style.visibility = done ? '' : 'hidden';
+			}
+		};
+		const clear = () => {
+			fig.querySelectorAll('.ctl-bar.on').forEach((x) => x.classList.remove('on'));
+			read.textContent = hint;
+		};
+		const show = (bar: HTMLElement) => {
+			fig.querySelectorAll('.ctl-bar.on').forEach((x) => x.classList.remove('on'));
+			bar.classList.add('on');
+			const h = document.createElement('div');
+			const b = document.createElement('div');
+			h.className = 'h';
+			b.className = 'b';
+			h.textContent = bar.dataset.head!;
+			b.textContent = bar.dataset.body!;
+			read.replaceChildren(h, b);
+		};
+
+		for (const panel of panels) {
+			const bars = [...panel.querySelectorAll<HTMLButtonElement>('.ctl-bar')];
+			bars[0].tabIndex = 0;
+			bars.forEach((bar, n) => {
+				for (const type of ['pointerenter', 'click', 'focus']) bar.addEventListener(type, () => show(bar));
+				bar.addEventListener('keydown', (e) => {
+					const next = bars[n + ({ ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key] ?? NaN)];
+					if (!next) return;
+					e.preventDefault();
+					bar.tabIndex = -1;
+					next.tabIndex = 0;
+					next.focus();
+				});
+			});
+		}
+		tabs.forEach((tab, n) =>
+			tab.addEventListener('click', () => {
+				cancelAnimationFrame(frame);
+				draw(current);
+				current = panels[n];
+				tabs.forEach((x) => x.setAttribute('aria-pressed', String(x === tab)));
+				panels.forEach((p) => (p.hidden = p !== current));
+				clear();
+			}),
+		);
+		fig.querySelector('[data-play]')!.addEventListener('click', () => {
+			cancelAnimationFrame(frame);
+			clear();
+			const t0 = performance.now();
+			const step = (t: number) => {
+				const now = Math.max(0, t - t0) / 1000;
+				draw(current, now);
+				if (now < +current.dataset.max!) frame = requestAnimationFrame(step);
+			};
+			frame = requestAnimationFrame(step);
+		});
+	}
+</script>
