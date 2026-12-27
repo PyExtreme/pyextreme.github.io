@@ -1,0 +1,327 @@
+---
+title: "83 of my agents' 98 wrong answers had a perfectly green trace"
+description: "I graded 540 agent runs and compared the grades with their traces. Error spans, latency, cost and token counts could not tell a wrong answer from a right one. Here is what did help, plus how to run Langfuse or Phoenix, what each costs, and how to bring one into a company."
+lede: "Tracing shows you what an agent did. It doesn't show you whether the answer was right. I had 540 recorded runs with known answers, and I used them to find out how big that gap is. The second half is practical: Langfuse and Phoenix, the trade-offs, the bill and the rollout."
+date: "2026-11-30"
+updated: "2026-12-27"
+tags:
+  - "AI agents"
+  - "Observability"
+  - "OpenTelemetry"
+  - "Langfuse"
+  - "Arize Phoenix"
+  - "Evaluation"
+featured: true
+prerequisites: "What an LLM agent with tools does (think, call a tool, read the result, repeat), and roughly what a log and a metric are. Traces and spans are explained."
+---
+
+import TraceGuess from '../../components/explainers/TraceGuess.astro';
+import GreenGrid from '../../components/explainers/GreenGrid.astro';
+
+**TL;DR**
+
+- I graded 540 runs of three incident-diagnosis agents. 98 gave a wrong answer. **83 of those 98 had no error span and finished with status OK.**
+- Error spans were useless as an alarm: 143 runs had one, and **134 of them were right**. Latency, call count, context size and trace size were no better than a coin flip.
+- In one confident miss, the agent cited a tool result that said the opposite of its claim. The proof was sitting in a green trace.
+- What helped was **joining a grade to every trace**. A check that compares the answer with the tool results found wrong runs at about three times the base rate for the single agent.
+- **Phoenix** is one container and free to self-host with every feature. **Langfuse** has a cheap cloud plan and an MIT core, but self-hosting it means running six services. Costs and a rollout plan are below.
+
+## Try it first
+
+These are real runs of one agent on four different incidents. Each bar is the run from start to finish.
+
+<TraceGuess />
+
+I built the agent and I can't do this from the bars either.
+
+## What a trace gives you
+
+A **trace** is the record of one run. It is made of **spans**, one for each step, nested like a call stack:
+
+```text
+run                           11.2 s   OK
+└─ agent                      10.7 s   OK
+   ├─ model call               1.6 s   OK   9,867 tokens
+   ├─ tool: latency_breakdown  58 ms   OK
+   ├─ tool: metric_change      10 ms   OK
+   ├─ tool: onset_order        16 ms   OK
+   └─ model call               1.5 s   OK   ...
+```
+
+I would not run an agent without this. In [MarketLane AI](/projects/marketlane-ai/), one stock scan makes a few hundred model calls across queue workers and three model vendors. Every call carries the same trace id into Langfuse, OpenTelemetry and the database row it produced. When a scan is slow or expensive, I can find the stage and the call that did it. The spans also record which model answered, read from the provider's response instead of my config. That is how you notice a provider swapping the model under you.
+
+Traces are good at slow, expensive and crashed. My question was about wrong.
+
+## 540 runs, graded
+
+The runs come from [AI Incident Commander](/projects/ai-incident-commander/), my benchmark for agents that diagnose production incidents. There are 60 simulated incidents, three agent designs and three repeats of each. The cause of every incident is known, which makes grading exact. All 540 runs were already exported as OpenTelemetry traces.
+
+I call a run **green** when no span has an ERROR status and the run finished as OK. That is what a dashboard would show you as healthy.
+
+<GreenGrid />
+
+| | Single agent | Multi-agent | Causal engine | All |
+|---|---|---|---|---|
+| Runs | 180 | 180 | 180 | 540 |
+| Wrong answers | 19 | 30 | 49 | 98 |
+| **Wrong with a green trace** | **17** | **23** | **43** | **83** |
+| Right with an ERROR span | 87 | 46 | 1 | 134 |
+
+The error spans were nearly all the same thing: the agent called `log_search` with bad arguments, got an error, fixed the call and moved on. An alert on error spans would have fired 143 times and been wrong 134 times.
+
+The usual dashboard numbers did no better. For each one I measured how often a wrong run scores higher than a right run. 0.50 is a coin flip:
+
+| Signal | Score |
+|---|---|
+| Wall time | 0.51 |
+| Number of model calls | 0.50 |
+| Largest context | 0.50 |
+| Trace size | 0.49 |
+
+That is all three agents together. The causal engine alone was a little better, 0.60 to 0.63, which is still far too weak to alert on.
+
+Running the agent again didn't settle it. In 15 of the single agent's 19 wrong runs, all three repeats gave the same wrong answer.
+
+### Does it hold on real incidents?
+
+Partly. I ran the same comparison on 45 incidents from real microservice apps, two agents each, with two different models. 14 of those 180 runs were wrong.
+
+- With the smaller model, all 8 wrong runs finished as OK, and 5 were fully green. I had predicted at least 6.
+- With the larger, slower model, 5 of the 6 wrong runs had timed out, hit a turn limit or failed in some other way. The status gave them away.
+
+Loud failures are easy to see. The quiet ones are the problem, and how many you have depends on your model and your limits.
+
+## Inside a green trace
+
+17 of the single agent's 19 misses were the same kind of incident, a retry storm. The gateway starts retrying, load multiplies, and the inference servers run out of KV cache. The agent sees the full cache and blames the inference server.
+
+Here is one of those runs in Phoenix. The status is OK and the agent says it is confident. The `correct` score of 0.00 is a label I added.
+
+![A Phoenix trace view of one agent run. Status is OK, latency is 11.1 seconds, every step is unflagged, the agent's conclusion is "confident", and the attached "correct" score reads 0.00](/images/blog/green-traces/phoenix-green-wrong.png)
+
+In its third tool call the agent asked which moved first, the cache or the retries. The tool answered:
+
+```json
+{"first": "b", "onset_a_s": 76, "onset_b_s": 41}
+```
+
+`a` is the inference server's cache and `b` is the gateway's retry rate. The retries came first, by 35 seconds. A later tool call added that the retry rate was up about 5,900 times. Then the agent wrote this, and cited that same result as evidence:
+
+> llm-gateway retry-rate rose about 5900x, but its onset came after the inference-side kv-cache rise [...]
+
+It read the result backwards. My validator accepted the claim because the citation was real. Nothing checked that the citation agreed with the sentence.
+
+This wasn't a one-off. In 10 of the 17 retry-storm misses, a tool had told the agent that retries were up, or that the gateway moved first, or both.
+
+## Sometimes the telemetry is the bug
+
+Before trusting a dashboard, ask who checked it. Three from my own work:
+
+**A 99.7% error rate with no failed requests.** Behind one gateway, the [llm-d router](/open-source/llm-d-router-3641/) counted every successful response as a model server error. The status header has two legal encodings and the router read only one. Every client got a 200. The alerts fired from the first minute and every request span was marked as an error.
+
+**Metrics that failed because of someone else's request.** In the [llm-d inference simulator](/open-source/llm-d-inference-sim-801/), a client that cancelled a stream could make the next Prometheus scrape return 500, with a complete and valid metrics page in the body.
+
+**An agent that cost $0.** My first benchmark report showed HolmesGPT as free. The report was reading its cost from the wrong event.
+
+## What to add, in order
+
+**1. Put the outcome on the trace.** Nothing above was possible until each trace had a right or wrong label. In production you won't have an answer key, but you usually get something later: the ticket was reopened, the user edited the draft, the refund was reversed. Store the trace id next to that event and send the result back as a score. This is the step I would do first and the one most teams skip.
+
+**2. Check the answer against the evidence.** I wrote a check that uses only the trace. It flags a run when the agent blames service X and a tool said something else moved before X. On the single agent it flagged 22 runs and 7 were wrong. That is 32%, against 11% if you pick runs at random. Then I tried it on 160 development runs I hadn't used to design it, graded on the service only. 8 of its 24 flags were wrong runs, against 11% overall. On the multi-agent system it barely beat chance (9 of 41, against 17%).
+
+It is no good as an alarm. It is a good way to choose which traces to read.
+
+I also tried a narrower check: "retries went up and the agent didn't blame the gateway". It was right 7 times out of 7 on the single agent's runs. On the development runs it was right 2 times out of 4. I had written a rule for failures I had already seen. Test yours on runs you haven't.
+
+**3. Read traces.** Hamel Husain and Shreya Shankar [suggest](https://hamel.dev/blog/posts/evals-faq/) a pool of about 100 varied traces, with the first 30 labelled by you before any model helps. Anthropic's [guide to agent evals](https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents) says the same thing in three words: "Read the transcripts!"
+
+**4. Be careful with "keep all errors, sample the rest".** It is common advice for cutting trace storage. With my runs, keeping every trace that has an ERROR span plus 5% of the others would save about 13 of the 98 wrong answers. The other 85 would be gone. Keep everything until you know what your failures look like, or sample at random and keep anything that gets a bad score.
+
+**5. Page on infrastructure, diagnose with traces.** Queue age, 5xx rate, stuck runs and spend belong in your normal alerting. In MarketLane those alarms come from CloudWatch, and the traces are for the person who gets paged.
+
+## Langfuse and Phoenix
+
+These are the two open tools I have used. MarketLane sends its traces to Langfuse Cloud. Incident Commander and MarketLane Research use Phoenix. Both accept OpenTelemetry, both store scores against traces, and either one would have shown me everything above.
+
+### Langfuse
+
+```python
+from langfuse import get_client, observe, propagate_attributes
+
+langfuse = get_client()   # reads LANGFUSE_PUBLIC_KEY, _SECRET_KEY and _BASE_URL
+
+@observe(name="diagnose")
+def diagnose(case_id, question):
+    with propagate_attributes(session_id=case_id):
+        with langfuse.start_as_current_observation(
+            as_type="generation", name="investigate", model="claude-haiku", input=question
+        ) as gen:
+            answer, served_model, usage = call_model(question)
+            gen.update(output=answer, model=served_model, usage_details=usage)
+        return answer, langfuse.get_current_trace_id()
+
+# Later, when you learn whether it was right:
+langfuse.create_score(trace_id=trace_id, name="correct", value=0, data_type="BOOLEAN")
+```
+
+Save the trace id with the answer. That is what makes the last line possible a week later.
+
+### Phoenix
+
+```bash
+docker run -p 6006:6006 -p 4317:4317 arizephoenix/phoenix:latest
+```
+
+```python
+from phoenix.otel import register
+from phoenix.client import Client
+
+register(project_name="incident-commander", auto_instrument=True, batch=True)
+
+# Later:
+Client(base_url="http://localhost:6006").traces.log_trace_annotations(
+    trace_annotations=[{
+        "trace_id": trace_id,
+        "name": "correct",
+        "annotator_kind": "CODE",
+        "result": {"label": "wrong", "score": 0.0},
+    }]
+)
+```
+
+`auto_instrument` picks up whichever OpenInference packages you have installed, such as `openinference-instrumentation-openai`. With labels attached, `trace_annotations['correct'].label == 'wrong'` in the filter box returned my 98 wrong runs.
+
+One surprise: Phoenix replies 200 when a span is queued, before it is stored. I sent labels a few seconds after a bulk load and got a 404. Send scores later, or retry.
+
+### The trade-offs
+
+| | Langfuse | Phoenix |
+|---|---|---|
+| Licence | [MIT core](https://langfuse.com/pricing-self-host), paid key for some features | [Elastic License 2.0](https://github.com/Arize-ai/phoenix/blob/main/LICENSE). Fine to run inside your company. You can't sell it as a hosted service |
+| Parts to run yourself | Web, worker, Postgres, ClickHouse, Redis or Valkey, blob storage | [One container](https://arize.com/docs/phoenix/self-hosting/architecture), with SQLite or Postgres |
+| Hosted option | Cloud, from $0. EU, US, Japan and HIPAA regions | I found no hosted Phoenix. Arize sells AX, a separate product |
+| Free when self-hosted | SSO and organisation roles. [Needs a key](https://langfuse.com/self-hosting/license-key): project roles, audit logs, retention policies, server-side masking | [Every feature](https://arize.com/docs/phoenix/self-hosting), including SSO, roles and retention |
+| Getting data in | OTLP over HTTP. [No gRPC yet](https://langfuse.com/integrations/native/opentelemetry) | OTLP over HTTP and gRPC |
+| Separating teams | Organisations and projects | Projects. One instance is one tenant |
+| Watch out for | Six services to patch and back up | [Login is off](https://arize.com/docs/phoenix/self-hosting/features/authentication) until you enable it, and the first admin password is `admin`. Retention is [unlimited by default](https://arize.com/docs/phoenix/settings/data-retention) |
+| Owner | ClickHouse, since [January 2026](https://www.orrick.com/en/News/2026/01/Open-source-LLM-Observability-Langfuse-Acquired-by-ClickHouse-Inc) | Arize, bought by Dynatrace in [October 2026](https://www.dynatrace.com/news/press-release/dynatrace-completes-acquisition-of-arize/) |
+
+**Choose Langfuse Cloud** if your data may leave your network and nobody wants to run a database. It is also the better fit when product people will manage prompts and review traces next to engineers.
+
+**Choose Phoenix** if data has to stay inside, if one team is starting out, or if you want evaluation on a laptop. You can be looking at your own traces in a few minutes.
+
+**Self-host Langfuse** when you have outgrown one Postgres and already have people who run ClickHouse. I haven't self-hosted it. My sizing below comes from its documentation.
+
+Both companies were bought this year. That is a good reason to instrument with OpenTelemetry and treat the backend as replaceable.
+
+## What it costs
+
+### Langfuse Cloud
+
+[Billing](https://langfuse.com/pricing) is per unit, and every trace, observation and score is a unit. My single agent averages 24 spans a run and the multi-agent one averages 50. Adding one trace and one score gives 26 and 52 units:
+
+| Runs a month | Single agent, Core plan | Multi-agent, Core plan |
+|---|---|---|
+| 1,000 | $29 | $29 |
+| 10,000 | $42 | $63 |
+| 100,000 | $216 | $398 |
+
+The first cell fits in the free plan, which covers 50,000 units a month (about 950 multi-agent runs). Core keeps 90 days of history visible. Pro costs $170 a month more and gives you three years. SSO and finer roles are a $300 add-on to Pro.
+
+**Your bill follows the number of spans, not the number of users.** A chatty agent framework that wraps every helper in a span can double it.
+
+### Running it yourself
+
+These are my estimates from AWS on-demand prices in us-east-1, checked in December 2026, at 730 hours a month. The replica counts are my choice. Traffic, backups and tax are extra.
+
+| Setup | What runs | About, per month |
+|---|---|---|
+| Phoenix, one team | 2 vCPU / 4 GB VM, small Postgres with 50 GB, load balancer | **$100** |
+| Phoenix, redundant | 2 containers, Multi-AZ Postgres with 100 GB, load balancer | **$280** |
+| Langfuse, one team | [One VM with 4 cores, 16 GB, 100 GB disk](https://langfuse.com/self-hosting/deployment/docker-compose) on Docker Compose, load balancer | **$145** |
+| Langfuse, mostly redundant | 2 web and 2 worker containers, Multi-AZ Postgres, 2 Valkey nodes, entry-level ClickHouse Cloud, S3, load balancer | **$660** |
+
+I found no CPU or memory guidance in Phoenix's docs and measured it myself. Loading all 540 traces (15,588 spans) took 10 seconds on my 8 GB laptop. Memory peaked near 475 MB and the SQLite file ended at 34 MB. That is about 2 KB a span, or **110 MB for every 1,000 multi-agent runs**. I had left prompts out and cut tool results to 2,000 characters. With full prompts, expect many times more.
+
+For Langfuse, the [documented minimums](https://langfuse.com/self-hosting/configuration/scaling) are 2 CPU and 4 GB each for web, worker and Postgres, 1 CPU and 1.5 GB for Redis, and 2 CPU and 8 GB for ClickHouse, with 16 GB advised for larger deployments. Docker Compose has no failover, and the entry-level ClickHouse Cloud tier in my larger estimate is a single replica.
+
+The servers are the cheap part. Someone has to do upgrades, backups and access requests. If that takes more than a few hours a month, the cloud plan is cheaper than your engineer.
+
+## Bringing it into your company
+
+This is the order I would do it in. Move on when the "done when" is true.
+
+**1. Pick one agent and one question.** "Why did this run cost $4?" is a good question. "We need observability" is not. *Done when* one person has answered it from a trace.
+
+**2. Agree the data rules before the first span ships.** Prompts contain customer data. Decide what is captured, who can read it, which region it lives in and how long it stays. Start with content capture off. In MarketLane, prompts and outputs are replaced by a hash and a size before they leave the process. *Done when* security has signed off on a one-page list of fields.
+
+**3. Put an OpenTelemetry Collector in the middle.** Applications send to the collector, and the collector sends to the backend. Redaction and routing then live in one place, and changing vendors is a config change. I ran this one with test data, pointed at both backends:
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      http: { endpoint: 0.0.0.0:4318 }
+
+processors:
+  attributes/redact:
+    actions:
+      - { key: gen_ai.input.messages, action: delete }
+      - { key: gen_ai.output.messages, action: delete }
+      - { key: user.email, action: delete }
+  batch: {}
+
+exporters:
+  otlphttp/langfuse:
+    endpoint: https://cloud.langfuse.com/api/public/otel
+    headers:
+      Authorization: "Bearer ${env:LANGFUSE_SECRET_KEY}"
+      langfuse-project-id: ${env:LANGFUSE_PROJECT_ID}
+      x-langfuse-ingestion-version: "4"
+  otlphttp/phoenix:
+    endpoint: http://phoenix:6006
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [attributes/redact, batch]
+      exporters: [otlphttp/langfuse, otlphttp/phoenix]
+```
+
+Both backends got the span, and the prompt and email were gone. List the attribute names your own libraries write, because this only deletes what you name. Phoenix's instrumentors use `input.value` and `llm.input_messages`, for example.
+
+*Done when* you can send traces to a second backend without touching an application.
+
+**4. Instrument the shared path once.** If teams share a model gateway or a client library, do it there. Agree on a few fields every span must carry: service, environment, agent version, prompt version and session id. *Done when* a new service gets traces by upgrading one package.
+
+**5. Connect outcomes.** Each product team picks one signal that means "this was wrong" and sends it as a score. The platform team can't choose it for them. *Done when* you can list last week's wrong answers.
+
+**6. Read, label, then automate.** Label around 100 traces, name the failure types, and turn the common ones into checks that run in CI. *Done when* a prompt change is blocked by a check that came from a real failure.
+
+**7. Then roll out to the next team,** with a budget owner and a retention setting from day one.
+
+| Who | Owns |
+|---|---|
+| Platform | Collector, backend, shared library, the bill |
+| Product team | The outcome signal, labels, checks |
+| Security | The field list, access, retention |
+
+## Rules I would keep
+
+- **Tracing must never break the agent.** If the backend is down, the run continues. In Incident Commander the agent code isn't even allowed to import the tracing code, and a lint rule enforces it.
+- **Keep run ids and user ids out of metric labels.** They belong on spans. As labels they create a new time series for every run.
+- **Don't add up tokens across every span.** A parent span can repeat its children's usage, and the OpenTelemetry docs warn about double counting.
+- **Flush before the process dies.** On Lambda, the end of the run is what you lose.
+
+## Where this is heading
+
+**The standard is still moving.** OpenTelemetry's conventions for AI moved to [their own repository](https://github.com/open-telemetry/semantic-conventions-genai) and had a first release, v0.1.0, in November. It renamed several spans and attributes, and every page I read is still marked Development. Pin your versions.
+
+**Research is working on "which step broke it?"** In [a 2025 benchmark](https://arxiv.org/abs/2505.00212), the best method named the right step 14.2% of the time. [A paper from August](https://arxiv.org/abs/2608.24361) reports 55.2% on the generated half of that benchmark and 29.3% on the hand-made half. Better, and still not something to page on.
+
+**Traces are reaching the GPU.** [llm-d](https://llm-d.ai/docs/operations/observability/tracing) can trace a request through routing, scoring and the model server. An agent step could then be followed down to the cache miss that slowed it.
+
+## Limits
+
+One simulator, one model for the main result, and agents I wrote myself. A single incident type causes most of the single agent's misses. Your share of green failures will be different. The method carries over, though: grade 100 runs, count how many of the wrong ones were green, and you will know how much your dashboard is hiding.

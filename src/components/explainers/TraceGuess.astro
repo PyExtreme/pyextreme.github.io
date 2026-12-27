@@ -1,0 +1,89 @@
+---
+// Four recorded agent runs. The reader picks the two that gave a wrong answer, then sees the grades.
+import data from '../../data/blog/green-traces.json';
+
+type Span = [kind: string, name: string, start: number, end: number, status: string];
+const runs = data.guess.map((g, i) => ({ ...g, id: 'ABCD'[i], spans: g.spans as unknown as Span[] }));
+const bad = (s: string) => s === 'invalid_args' || s === 'error';
+const max = Math.max(...runs.map((r) => r.wall));
+const name = ([service, fault]: string[]) => `${service}, ${fault}`;
+---
+
+<figure class="tg theme-light" data-tg>
+	<figcaption class="tg-eyebrow">Interactive · four real runs of the same agent</figcaption>
+	<p class="tg-q">Two of these runs gave the wrong answer. Which two?</p>
+	<div class="tg-legend"><span><i class="llm" aria-hidden="true" />model call</span><span><i class="tool" aria-hidden="true" />tool call</span><span><i class="err" aria-hidden="true" />tool call with ERROR status</span></div>
+	{runs.map((r) => (
+		<div class="tg-run" data-ok={String(r.ok)}>
+			<button type="button" class="tg-pick" aria-pressed="false" aria-label={`Run ${r.id}: ${r.wall} seconds, ${r.llm} model calls, ${r.tools} tool calls, ${r.errors} errors, agent says ${r.said}`}>
+				<span class="tg-id">{r.id}</span>
+				<span class="tg-body">
+					<span class="tg-track" aria-hidden="true">
+						{r.spans.map(([k, , a, b, s]) => <span class={bad(s) ? 'err' : k} style={`left:${(100 * a) / max}%;width:${(100 * (b - a)) / max}%`} />)}
+					</span>
+					<span class="tg-stats">{r.wall.toFixed(1)} s · ${r.usd.toFixed(3)} · {r.llm} model calls · {r.tools} tool calls · {r.errors} errors · status OK · agent says “{r.said}”</span>
+				</span>
+			</button>
+			<p class="tg-ans" hidden><b>{r.ok ? 'Right.' : 'Wrong.'}</b> It blamed {name(r.blamed)}.{!r.ok && ` The real cause was ${name(r.truth)}.`}</p>
+		</div>
+	))}
+	<div class="tg-foot"><button type="button" class="tg-go" disabled>Check my two picks</button><span class="tg-read" aria-live="polite">Pick two runs.</span></div>
+</figure>
+
+<style is:global>
+	.tg { margin: 2.4em 0; padding: 20px 20px 16px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 15px; line-height: 1.5; }
+	.tg-eyebrow { display: block; margin-bottom: 10px; font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.tg .tg-q { margin: 0 0 10px; font-weight: 600; }
+	.tg-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-bottom: 12px; font-size: 12.5px; color: var(--ink-soft); }
+	.tg-legend span { display: inline-flex; align-items: center; gap: 6px; }
+	.tg-legend i { width: 12px; height: 12px; border-radius: 2px; }
+	.tg .llm { background: #257de0; }
+	.tg .tool { background: #7d8a86; }
+	.tg .err { background: #c8402f; }
+	.tg-run { margin-bottom: 10px; }
+	.tg-pick { display: flex; gap: 12px; align-items: center; width: 100%; padding: 10px 12px; border: 1px solid var(--line-strong); border-radius: 6px; background: #fff; color: var(--ink); font: 400 13px/1.45 var(--font-sans); text-align: left; cursor: pointer; }
+	.tg-pick[aria-pressed='true'] { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); background: #f3f6f5; }
+	.tg-pick:disabled { cursor: default; }
+	.tg-id { font-weight: 700; font-size: 16px; }
+	.tg-body { flex: 1; min-width: 0; }
+	.tg-track { position: relative; display: block; height: 18px; margin-bottom: 5px; border-radius: 3px; background: #eef2f0; overflow: hidden; }
+	.tg-track > span { position: absolute; top: 2px; bottom: 2px; min-width: 3px; border-radius: 1px; }
+	.tg-track > .err { min-width: 5px; z-index: 1; }
+	.tg-stats { display: block; color: var(--ink-soft); }
+	.tg .tg-ans { margin: 4px 0 0 12px; font-size: 13.5px; }
+	.tg-run[data-ok='false'] .tg-ans b { color: #a93224; }
+	.tg-run[data-ok='true'] .tg-ans b { color: #1d7a4f; }
+	.tg-foot { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-top: 12px; font-size: 13.5px; }
+	.tg-go { padding: 9px 14px; border: 0; border-radius: 6px; background: var(--ink); color: #fff; font: 600 13px var(--font-sans); cursor: pointer; }
+	.tg-go:disabled { background: #dfe5e2; color: #5c6561; cursor: default; }
+	.tg-pick:focus-visible, .tg-go:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+</style>
+
+<script>
+	for (const fig of document.querySelectorAll<HTMLElement>('[data-tg]')) {
+		const rows = [...fig.querySelectorAll<HTMLElement>('.tg-run')];
+		const picks = rows.map((r) => r.querySelector<HTMLButtonElement>('.tg-pick')!);
+		const go = fig.querySelector<HTMLButtonElement>('.tg-go')!;
+		const read = fig.querySelector<HTMLElement>('.tg-read')!;
+		const on = () => picks.filter((p) => p.getAttribute('aria-pressed') === 'true');
+		for (const p of picks) {
+			p.addEventListener('click', () => {
+				const pressed = p.getAttribute('aria-pressed') === 'true';
+				if (!pressed && on().length === 2) {
+					read.textContent = 'You already have two. Unpick one first.';
+					return;
+				}
+				p.setAttribute('aria-pressed', String(!pressed));
+				go.disabled = on().length !== 2;
+				read.textContent = on().length === 2 ? '' : 'Pick two runs.';
+			});
+		}
+		go.addEventListener('click', () => {
+			const hits = rows.filter((r, i) => r.dataset.ok === 'false' && picks[i].getAttribute('aria-pressed') === 'true').length;
+			rows.forEach((r) => (r.querySelector<HTMLElement>('.tg-ans')!.hidden = false));
+			picks.forEach((p) => (p.disabled = true));
+			go.disabled = true;
+			read.textContent = `You found ${hits} of 2. Guessing gets 1 on average.`;
+		});
+	}
+</script>
