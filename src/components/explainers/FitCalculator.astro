@@ -1,0 +1,100 @@
+---
+// Weights + cache against one card's memory. Qwen3-4B on the L4 is measured; the rest is the same arithmetic.
+import fit from '../../data/blog/fit.json';
+
+const overhead = fit.l4.memory_gib - fit.l4.usable_gib; // working space, measured on the L4 and assumed for the others
+// Memory PyTorch can see: nvidia-smi's total minus the 0.45 GiB the L4 lost between the two.
+const cards = [
+	{ name: 'L4 · 24 GB', gib: fit.l4.memory_gib },
+	{ name: 'RTX 4090 · 24 GB', gib: 24564 / 1024 - 0.45 },
+	{ name: 'RTX 5090 · 32 GB', gib: 32607 / 1024 - 0.45 },
+	{ name: 'H100 · 80 GB', gib: 81559 / 1024 - 0.45 },
+];
+const groups = [
+	{ id: 'card', label: 'Card', start: 0, options: cards.map((c) => c.name) },
+	{ id: 'model', label: 'Model', start: 3, options: fit.models.map((m) => m.name) },
+	{ id: 'weights', label: 'Model stored in', start: 2, options: ['16-bit', 'FP8', 'INT4'] },
+	{ id: 'cache', label: 'Cache stored in', start: 0, options: ['16-bit', 'FP8'] },
+	{ id: 'size', label: 'Each person holds', start: 0, options: ['1,200 tokens', '8,000 tokens', '32,000 tokens'] },
+];
+const payload = JSON.stringify({ cards: cards.map((c) => c.gib), models: fit.models, overhead, extra: fit.l4.fp8_cache_extra_gib, measured: fit.l4.measured_tokens });
+---
+
+<figure class="fc theme-light" data-fit={payload}>
+	<figcaption class="fc-eyebrow">Interactive · will it fit, and for how many people?</figcaption>
+	<div class="fc-groups">
+		{groups.map((g) => (
+			<div class="fc-group" role="group" aria-label={g.label}>
+				<span>{g.label}</span>
+				{g.options.map((o, i) => <button type="button" data-group={g.id} data-i={i} aria-pressed={i === g.start ? 'true' : 'false'}>{o}</button>)}
+			</div>
+		))}
+	</div>
+	<div class="fc-bar" aria-hidden="true"><i class="fc-weights"></i><i class="fc-cache"></i><i class="fc-rest"></i></div>
+	<div class="fc-key">
+		<span><i class="fc-weights"></i>Model <b data-weights></b></span>
+		<span><i class="fc-cache"></i>Cache <b data-cache></b></span>
+		<span><i class="fc-rest"></i>Working space <b data-rest></b></span>
+	</div>
+	<p class="fc-out" aria-live="polite"><strong data-people></strong><span data-why></span></p>
+	<p class="fc-note">Qwen3-4B on the L4 is measured. Everything else is arithmetic that assumes the same working space.</p>
+</figure>
+
+<style is:global>
+	.fc { margin: 2.4em 0; padding: 20px 20px 14px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 14px; line-height: 1.45; }
+	.fc-eyebrow { margin-bottom: 14px; font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.fc-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
+	.fc-group > span { flex: 0 0 130px; font-weight: 600; font-size: 13px; }
+	.fc-group button { padding: 7px 10px; border: 1px solid var(--line-strong); border-radius: 8px; background: transparent; color: var(--ink-soft); font: 500 12px/1.2 var(--font-mono); cursor: pointer; }
+	.fc-group button[aria-pressed='true'] { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+	.fc-bar { display: flex; gap: 2px; height: 44px; margin: 18px 0 10px; overflow: hidden; border-radius: 4px; }
+	.fc-bar i { display: block; height: 100%; min-width: 0; transition: width 0.25s; }
+	.fc-weights { background: #8fbdf3; }
+	.fc-cache { background: #f3b27c; }
+	.fc-rest { background: #dfe4e1; }
+	.fc[data-over] .fc-bar .fc-weights { background: repeating-linear-gradient(135deg, #8fbdf3 0 8px, #c9dff8 8px 16px); }
+	.fc-key { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; }
+	.fc-key span { display: inline-flex; align-items: center; gap: 6px; }
+	.fc-key i { width: 12px; height: 12px; border-radius: 2px; }
+	.fc .fc-out { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; min-height: 3.4em; margin: 16px 0 0; }
+	.fc-out strong { font-size: 30px; line-height: 1.1; }
+	.fc .fc-note { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+	@media (max-width: 640px) {
+		.fc { padding: 14px 12px 10px; }
+		.fc-group > span { flex-basis: 100%; }
+	}
+	@media (prefers-reduced-motion: reduce) { .fc-bar i { transition: none; } }
+</style>
+
+<script>
+	for (const fig of document.querySelectorAll<HTMLElement>('[data-fit]')) {
+		const { cards, models, overhead: base, extra, measured } = JSON.parse(fig.dataset.fit!);
+		const buttons = [...fig.querySelectorAll<HTMLElement>('[data-group]')];
+		const pick = (g: string) => Number(buttons.find((b) => b.dataset.group === g && b.getAttribute('aria-pressed') === 'true')!.dataset.i);
+		const set = (sel: string, text: string) => (fig.querySelector(sel)!.textContent = text);
+		const draw = () => {
+			const total = cards[pick('card')], model = models[pick('model')];
+			const weights = model.gib[['bf16', 'fp8', 'int4'][pick('weights')]];
+			const overhead = base + (pick('cache') ? extra : 0);
+			const left = total - overhead - weights;
+			const known = pick('card') + pick('model') === 0 && measured[['bf16', 'fp8', 'int4'][pick('weights')] + (pick('cache') ? '-kv8' : '')];
+			const tokens = known || Math.max(0, (left * 2 ** 30) / (model.kv_bytes / [1, 2][pick('cache')]));
+			const people = Math.floor(tokens / [1200, 8000, 32000][pick('size')]);
+			const parts = left > 0 ? [weights, left, overhead] : [weights, 0, overhead];
+			const sum = parts.reduce((a, b) => a + b, 0);
+			fig.querySelectorAll<HTMLElement>('.fc-bar i').forEach((el, i) => (el.style.width = `${(100 * parts[i]) / sum}%`));
+			fig.toggleAttribute('data-over', left <= 0);
+			set('[data-weights]', `${weights.toFixed(1)} GiB`);
+			set('[data-rest]', `${overhead.toFixed(1)} GiB`);
+			set('[data-cache]', left > 0 ? `${left.toFixed(1)} GiB` : 'none');
+			set('[data-people]', left <= 0 ? "Doesn't fit" : people === 0 ? 'Fits, for nobody' : people === 1 ? '1 person' : `${people.toLocaleString('en-US')} people`);
+			set('[data-why]', left <= 0 ? `It needs ${(-left).toFixed(1)} GiB more than this card has.` : `at once. The cache has room for ${(Math.round(tokens / 100) * 100).toLocaleString('en-US')} tokens.`);
+			if (left > 0 && people === 0) set('[data-why]', `The cache has room for ${(Math.round(tokens / 100) * 100).toLocaleString('en-US')} tokens, less than one conversation.`);
+		};
+		buttons.forEach((b) => b.addEventListener('click', () => {
+			buttons.filter((x) => x.dataset.group === b.dataset.group).forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+			draw();
+		}));
+		draw();
+	}
+</script>

@@ -1,0 +1,324 @@
+---
+title: "Will it fit, and for how many people?"
+description: "A model that fits on your GPU can still run out of memory when people use it. How to work out both numbers before you rent anything, and what 8-bit and 4-bit versions change."
+lede: "In Part 1 my GPU ran out of memory at about 72 users. One flag raised that to 135 and let the busy server write 44% more tokens per second. It shrinks the cache and leaves the model alone."
+date: "2027-01-26"
+tags: ["LLM inference", "Quantization", "KV cache", "vLLM", "GPU cost"]
+prerequisites: "Part 1 helps, but you can start here. Every term is explained."
+draft: true
+---
+
+import FitCalculator from '../../components/explainers/FitCalculator.astro';
+import RoundWeights from '../../components/explainers/RoundWeights.astro';
+import WhoWins from '../../components/explainers/WhoWins.astro';
+
+"Will this model fit on my GPU?" is only half a question. The other half is how many people can use it before the memory runs out.
+
+Pick a card and a model:
+
+<FitCalculator />
+
+Try two things. Put Qwen3-8B in 16-bit on the L4, then give each person 32,000 tokens. The model loads and there is no room for a single conversation. Then compare Qwen3-14B in INT4 with Qwen3-8B in 16-bit. The bigger model leaves room for twice as many people.
+
+**What I found**
+
+- Storing the **cache** in 8 bits made room for 63 more users. Storing the **model** in 8 bits made room for 20.
+- With the 8-bit cache, 128 users ran with nobody evicted. The wait for the first word fell from 30 seconds to 1.5.
+- The 4-bit model was the fastest at every number of users. It also got about 2 more questions wrong in every 100.
+- The 8-bit model was no faster than the original on a busy server. This GPU did its maths in 16 bits anyway, and one line in the log said so.
+
+## Before you start
+
+- **Token**: a piece of text, about three quarters of an English word.
+- **Weights**: the numbers that make up the model. They are loaded once and everybody shares them.
+- **KV cache**: the model's notes on each conversation. Everybody needs their own, and it grows with every token.
+- **GiB**: 1,073,741,824 bytes, about 7% more than a GB.
+- **Quantization**: storing numbers with fewer bits. 16-bit is the usual format. FP8 uses 8 bits and INT4 uses 4.
+
+The setup is the same as in Part 1: Qwen3-4B on one NVIDIA L4 (24 GB) with vLLM 0.36.0. Each user sends 1,000 tokens and gets 200 back.
+
+## Where 24 GB goes
+
+When vLLM starts, it logs what it did with the memory. This is my server from Part 1:
+
+| What | GiB | Who it belongs to |
+|---|---|---|
+| Weights | 7.6 | Shared by everybody |
+| Working space | 2.5 | The engine |
+| KV cache | 11.9 | Split between users |
+
+You can work out both big numbers yourself.
+
+**Weights** are the number of parameters times the bytes for each one. Qwen3-4B has about 4 billion parameters at 2 bytes each. That is 8 billion bytes, or about 7.5 GiB.
+
+**Cache** depends on the shape of the model, and `config.json` has everything you need. For each token, the model keeps two sets of numbers (a key and a value) in every layer:
+
+```
+36 layers × 8 heads × 128 numbers × 2 (key and value) × 2 bytes = 147,456 bytes per token
+```
+
+A finished request in my test holds 1,200 tokens, which is 169 MiB. Divide 11.9 GiB by that and you get 72 users. In Part 1, 64 users filled 90% of the cache, and at 128 users vLLM never ran more than 82 at once. It got above 72 because new users haven't filled their share yet.
+
+That is the whole calculation: **(card − working space − weights) ÷ (bytes per token × tokens per person)**.
+
+## What fewer bits do to a number
+
+FP8 and INT4 don't remove anything from the model. They round it. Here are real weights from the middle of Qwen3-4B:
+
+<RoundWeights />
+
+At 8 bits you can barely see a change. At 4 bits every number has to pick one of 16 values, and a typical one moves by 11%. The model survives this because each answer adds up thousands of these numbers and many of the errors cancel. At 2 bits there are only four values left, and the error is half the size of the number.
+
+Maarten Grootendorst's [visual guide to quantization](https://newsletter.maartengrootendorst.com/p/a-visual-guide-to-quantization) compares it to a photo printed with fewer colours. It is the best next read if you want to know how the rounding is chosen.
+
+**The files don't shrink as much as the name says.** Qwen's FP8 file is 4.8 GiB, and half of 7.5 is 3.7. The table that turns tokens into numbers stays in 16 bits, and the FP8 file holds two copies of it. vLLM loads one copy and uses 4.2 GiB. Check the file size before you plan around "half".
+
+## There are two things to shrink
+
+Most guides stop at the weights. vLLM can also store the cache in 8 bits, with one flag: `--kv-cache-dtype fp8`.
+
+I started a server for each combination and read the cache size from its log:
+
+| Model | Cache | Model size | Cached tokens | Users that fit | I predicted |
+|---|---|---|---|---|---|
+| 16-bit | 16-bit | 7.6 GiB | 87,040 | 72 | |
+| FP8 | 16-bit | 4.2 GiB | 110,592 | 92 | 93 |
+| INT4 | 16-bit | 2.5 GiB | 122,880 | 102 | 102 |
+| 16-bit | **FP8** | 7.6 GiB | 162,816 | **135** | 145 |
+| FP8 | **FP8** | 4.2 GiB | 210,944 | 175 | 186 |
+| INT4 | **FP8** | 2.5 GiB | 235,520 | 196 | 205 |
+
+Shrinking the model frees a fixed amount, once. Shrinking the cache makes every user cheaper. On this card, halving the cache did more than taking the model all the way down to 4 bits.
+
+It flips when the model barely fits. Qwen3-14B in 16 bits needs 27.5 GiB. No cache setting will load that on a 24 GB card, and the model has to shrink first.
+
+My predictions for the 8-bit cache were about 10 users too high. The flag also makes vLLM use different attention code on this GPU (FlashInfer in place of FlashAttention), and that code needs 0.8 GiB more working space.
+
+## Is a smaller model also faster?
+
+In Part 1, one user got 30 tokens per second. To write one token, the GPU reads the whole model from its memory, and the L4 reads 300 GB per second. A smaller model takes less time to read:
+
+| Model | Time to read it once | Measured time per token, one user | Tokens per second |
+|---|---|---|---|
+| 16-bit | 27 ms | 33.5 ms | 29 |
+| FP8 | 15 ms | 19.5 ms | 49 |
+| INT4 | 9 ms | 12.6 ms | 75 |
+
+For one user, reading is most of the wait. The smallest model wins easily.
+
+With 64 users, the GPU still reads the model once per step, and all 64 share the cost. Most of the step now goes to each user's own cache and tokens.
+
+<WhoWins />
+
+I got one thing badly wrong here. I expected FP8 to pass INT4 at about 18 users and reach 700 tokens per second at 64. It reached 468, which is no better than the 16-bit model.
+
+Fitting a line through the runs from 1 to 64 users shows where the time went:
+
+| Model | Fixed cost per step | Extra for each user |
+|---|---|---|
+| 16-bit | 29.8 ms | 1.53 ms |
+| INT4 | 8.3 ms | 1.56 ms |
+| FP8 | 14.4 ms | **1.76 ms** |
+| 16-bit, 8-bit cache | 31.3 ms | **1.10 ms** |
+
+A smaller model lowers the fixed cost. Only the 8-bit cache lowers the cost of each user, and a busy server is mostly users.
+
+Part of that gain comes from the different attention code. I ran the 16-bit cache on FlashInfer to check. At 64 users, the switch alone took me from 472 to 508 tokens per second. Halving the cache took it from 508 to 588.
+
+## The FP8 model that wasn't running in FP8
+
+FP8 should have made each user cheaper. The L4 is rated for [twice as much maths](https://www.nvidia.com/en-us/data-center/l4/) in FP8 as in 16-bit. It made each user more expensive, and the reason was in the startup log:
+
+```
+MarlinFp8LinearKernel runs ... activations as unquantized.
+Set VLLM_STRICT_QUANT_SCHEME=1 to forbid this fallback.
+```
+
+FP8 files come in more than one layout. Qwen's file has one scale for each block of 128 × 128 numbers, the layout DeepSeek uses. In vLLM 0.36.0, the code that multiplies this layout in FP8 needs a newer GPU than the L4 (Hopper or Blackwell). On older ones, vLLM keeps the weights in 8 bits and unpacks them to 16 every time it uses them. I got the smaller file and paid for the unpacking.
+
+Red Hat's [FP8 version](https://huggingface.co/RedHatAI/Qwen3-4B-FP8-dynamic) of the same model has one scale per row. From the vLLM source, the L4 can run that one in real FP8. I haven't measured it.
+
+**Before you trust an FP8 benchmark, search the log for `unquantized`.** Or start the server with `VLLM_STRICT_QUANT_SCHEME=1`, and it will refuse to start when this happens.
+
+Red Hat's team [tested bigger GPUs](https://arxiv.org/abs/2411.02355) and found that 4-bit was the best value for one request at a time, and 8-bit won when many were batched together. My L4 never got that second half, because it never ran the 8-bit maths.
+
+## What happens to the answers
+
+This is the part a memory calculator can't tell you. Two teams published scores for the 4-bit version of this exact model:
+
+| Test | 16-bit | INT4 | Who measured it |
+|---|---|---|---|
+| School maths (GSM8K) | 60.8 | 61.2 | [Red Hat](https://huggingface.co/RedHatAI/Qwen3-4B-quantized.w4a16) |
+| Broad knowledge (MMLU-Redux) | 83.7 | 82.0 | [Qwen](https://huggingface.co/Qwen/Qwen3-4B-AWQ) |
+| Competition maths (AIME 2024) | 73.8 | **65.0** | Qwen |
+| Competition maths (AIME 2024) | 71.4 | **63.9** | Red Hat |
+| Competition maths (AIME 2025) | 60.0 | 57.7 | Red Hat |
+
+The easy test shows no loss. The hard one drops by 8 points, and both teams saw it. AIME has only 30 questions a year, and the 2025 set fell by much less. I read this as a warning and not as an exact number.
+
+Red Hat's [FP8 version](https://huggingface.co/RedHatAI/Qwen3-4B-FP8-dynamic) went from 71.4 to 69.4 on AIME 2024 and up a point on AIME 2025. That is close to no change.
+
+If you only check a 4-bit model on easy questions, you will conclude that it is free.
+
+### My own check
+
+I asked each server the same 1,630 maths questions: all 1,319 from GSM8K, and the 311 from [MATH-500](https://huggingface.co/datasets/HuggingFaceH4/MATH-500) whose answer is a whole number. Thinking was off and the temperature was 0.
+
+I ran the original model twice. At temperature 0 you would expect the same answers. On GSM8K, only 617 of 1,319 came back word for word the same, because the order in which requests are batched changes tiny rounding errors. The final number changed on 28 of them. Any gap that small between two formats means nothing.
+
+| Model | Cache | GSM8K | MATH | Change over all 1,630 | Likely range |
+|---|---|---|---|---|---|
+| 16-bit | 16-bit | 92.2% | 83.9% | | |
+| 16-bit, second run | 16-bit | 92.0% | 84.6% | 0.0 | -0.7 to +0.7 |
+| 16-bit | FP8 | 92.4% | 85.5% | +0.5 | -0.6 to +1.6 |
+| FP8 | 16-bit | 92.9% | 84.2% | +0.6 | -0.4 to +1.6 |
+| FP8 | FP8 | 91.9% | 84.6% | -0.1 | -1.2 to +0.9 |
+| INT4 | 16-bit | 90.0% | 81.7% | **-2.2** | -3.6 to -0.8 |
+| INT4 | FP8 | 90.1% | 82.3% | **-2.0** | -3.2 to -0.7 |
+
+The last two columns are in percentage points. The range is a 95% interval, counted only from the questions where the two servers disagreed.
+
+INT4 lost about 2 points, and it did so in both runs. Nothing else moved by more than chance. The 8-bit cache surprised me most, because I used it without calibration. vLLM warns that this "may cause accuracy issues", and its [docs](https://docs.vllm.ai/en/latest/features/quantization/quantized_kvcache/) recommend calibrating with your own text. On these questions I couldn't find any harm. Longer conversations could be different.
+
+I also expected INT4 to lose more on the harder test. The two drops were about the same size, and 311 questions are too few to tell them apart.
+
+## Is this cheaper than an API?
+
+It can be, if the server is busy all day. My L4 cost $0.77 an hour as a spot instance, and it costs that at 3 in the morning too.
+
+Each request in my test has 5 tokens in for every token out. To compare fairly, I add the price of those 5 to the price of each token written. The API prices are from OpenRouter on 26 December 2026:
+
+| Option | Per million tokens written |
+|---|---|
+| Llama 3.1 8B, API | $0.14 |
+| **My L4: INT4 model, 8-bit cache, 192 users** | **$0.27** |
+| **My L4: 16-bit model, 8-bit cache, 128 users** | **$0.31** |
+| Gemma 3 4B, API | $0.35 |
+| My L4 as in Part 1, 64 users | $0.45 |
+| Qwen3.5 9B, API | $0.55 |
+| My L4 as in Part 1, one user | $7.28 |
+
+These are different models, and none of the API ones is Qwen3-4B, which I couldn't find there. The table shows the size of the gap and no more.
+
+My cheapest setup beats $0.35 only if it is full at least 78% of the time. That means nearly 200 people sending requests nonstop, day and night. Nothing I tried gets close to $0.14.
+
+There are good reasons to run your own: private data, a model you trained, or steady traffic. A lower bill at low traffic is not one of them.
+
+## What to do about it
+
+**1. Do the sum first.** Use the calculator above with your real conversation length. That is the input people get wrong. A chat that carries 8,000 tokens of history takes almost seven times the memory of my test.
+
+**2. If the model fits, shrink the cache first.** It is one flag, it uses the same model file, and it gave me the most users for no loss I could measure:
+
+```bash
+vllm serve Qwen/Qwen3-4B --kv-cache-dtype fp8
+```
+
+Then ask it 50 of your own hardest questions before you trust it.
+
+**3. Use INT4 when you need more speed or the model doesn't fit.** It was the fastest at every load. Budget for a few more wrong answers, and test the hard cases.
+
+**4. Use an FP8 model if your GPU can run that file in FP8.** Check the log. On my L4, Qwen's file saved memory and helped one user, and did nothing for 64.
+
+**5. Don't expect a cap on users to save you.** In Part 1, 128 users caused 67 evictions. vLLM let too many people in, ran out of cache, threw some out and did their work again. I tried `--max-num-seqs 72` to stop that. The evictions went to zero, and almost nothing else changed: 461 tokens per second against 447, and a 28-second wait against 30. People waited in line where they used to get thrown out. A full GPU needs more room or fewer users.
+
+If the model is still too big, some engines can keep part of it outside the GPU. [Paged Experts](https://www.lmsys.org/blog/2026-12-02-paged-experts/) does this for mixture-of-experts models on a 16 GB gaming card, for one user.
+
+## When it runs out
+
+Three things look alike from outside and need different fixes:
+
+| What you see | What happened | What to change |
+|---|---|---|
+| The server dies while loading | The weights don't fit | Smaller format or smaller model |
+| It loads, then refuses to start because of the cache | The weights fit, but the longest allowed conversation doesn't | Lower `--max-model-len`, or a smaller format |
+| It runs, then gets slow with many users | The cache is full and users are being evicted | An 8-bit cache, or fewer users per GPU |
+
+For the last one, watch `vllm:num_preemptions_total` on the `/metrics` page. It should stay at zero.
+
+## The bug I found in "throw it out and do it again"
+
+Every engine needs a plan for a full cache. SGLang calls its plan **retraction**. It stops a request, frees its memory, and later reads the prompt again together with everything written so far. The user should never notice.
+
+I found a case where they would. SGLang can return the model's internal numbers next to the text, one row for each token. When a request came back from retraction, the whole re-read was saved as if it were a single token. One slot held hundreds of rows.
+
+The text was right. The list also had the right length, which made the bug easy to miss. I rented an L4, gave SGLang a very small cache and sent 48 requests. SGLang retracted 47 of them, and all 47 came back broken. With my fix, none did.
+
+The fix keeps only the last row of the re-read. It is open for review as [SGLang #61400](https://github.com/sgl-project/sglang/pull/61400), and the [full write-up is here](/open-source/sglang-61399/).
+
+**If you test a server, test it while it is out of memory.** That code hardly runs on a quiet machine.
+
+## What I got right and wrong
+
+| I predicted | What happened |
+|---|---|
+| FP8 model: 93 users fit | 92 |
+| INT4 model: 102 users fit | 102 |
+| 8-bit cache: 145 users fit | **135**, because the new attention code needs more memory |
+| INT4 is fastest for one user, at 63 tokens per second | right, and faster than I thought: 75 |
+| FP8 is fastest at 64 users, at 700 tokens per second | **wrong**: 468, level with 16-bit and behind INT4 at 550 |
+| A cap of 72 stops the evictions | right |
+| The cap also gives at least the speed of 64 users | **wrong**: 461 against 472 |
+| FP8 stays within 1 point on GSM8K | right: +0.7, within chance |
+| INT4 loses more on MATH than on GSM8K | can't tell with 311 questions |
+
+## The running table
+
+The same workload as Part 1, with each setup at the number of users where it was fastest:
+
+| Setup | Users | Tokens per second | First word | Per million tokens |
+|---|---|---|---|---|
+| 16-bit model, as in Part 1 | 64 | 472 | 1.7 s | $0.45 |
+| FP8 model | 64 | 468 | 2.0 s | $0.46 |
+| INT4 model | 64 | 550 | 1.6 s | $0.39 |
+| 16-bit model, 8-bit cache | 128 | 679 | 1.5 s | $0.31 |
+| FP8 model, 8-bit cache | 128 | 619 | 1.8 s | $0.34 |
+| INT4 model, 8-bit cache | 192 | 784 | 1.5 s | $0.27 |
+
+I reran the first row for this part. Part 1 got 484 tokens per second and this run got 472. Treat any gap of 3% or less as noise.
+
+## Try it
+
+You need a GPU with 24 GB that supports FP8, such as an L4 or an RTX 4090. Budget about an hour.
+
+```bash
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install vllm==0.36.0 aiohttp
+curl -O https://pyextreme.github.io/code/gpu-prompt/bench.py
+curl -O https://pyextreme.github.io/code/fit/quality.py
+
+# For INT4, use Qwen/Qwen3-4B-AWQ here and in the commands below.
+vllm serve Qwen/Qwen3-4B --kv-cache-dtype fp8 --max-model-len 20480 --max-num-batched-tokens 2048 --enable-prompt-tokens-details
+```
+
+The startup log has the two lines that matter, `Model loading took` and `GPU KV cache size`. My full run of eight servers took 2 hours 49 minutes and cost about $2.16. Then, in a second terminal:
+
+```bash
+source .venv/bin/activate
+python bench.py load --model Qwen/Qwen3-4B --levels 1 64 128 --out load.json
+python quality.py --model Qwen/Qwen3-4B --out quality.json
+```
+
+Turn the GPU off when you are done.
+
+## What these numbers don't cover
+
+- Each number of users was run once. The original model is the only setup I have two full runs for.
+- One small model on one small GPU. On a bigger card the weights are a smaller share, and the cache matters even more.
+- Maths questions in English with thinking off. The published drop on AIME came with thinking on, which I don't test.
+- Short conversations. I didn't test the 8-bit cache on long ones.
+- Answers were cut off at 2,048 tokens. That hit 23 to 31 of the 311 MATH questions on every server, and I counted them as wrong.
+- The calculator uses the working space I measured on one card. Yours can differ.
+
+## Next
+
+Everything so far treats each request as new. Real chats aren't. The second message carries the whole first one with it, and the engine can skip what it has already read. In Part 1 that cut the wait for a 16,000-token prompt from 3.7 seconds to 64 ms.
+
+Part 3 looks at a case where the cache should hit and doesn't: your last answer, which the engine wrote itself a moment ago.
+
+## Read next
+
+- [A Visual Guide to Quantization](https://newsletter.maartengrootendorst.com/p/a-visual-guide-to-quantization) by Maarten Grootendorst, for how the rounding works.
+- [Transformer Inference Arithmetic](https://kipp.ly/transformer-inference-arithmetic/) by kipply, for the memory sums in more depth.
+- ["Give Me BF16 or Give Me Death"](https://arxiv.org/abs/2411.02355) by Kurtic and others, for half a million quality tests on Llama 3.1.
+- [vLLM's quantization docs](https://docs.vllm.ai/en/latest/features/quantization/), for which format runs on which GPU.

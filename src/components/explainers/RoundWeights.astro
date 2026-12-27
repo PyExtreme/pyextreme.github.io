@@ -1,0 +1,75 @@
+---
+// 128 real weights from Qwen3-4B, rounded the way a 4-bit file does it: one scale and one offset per group of 128.
+import fit from '../../data/blog/fit.json';
+
+const w = fit.weights128, lo = Math.min(...w), hi = Math.max(...w);
+const SHOW = 24, W = 640, H = 190, PAD = 12;
+const x = (i: number) => PAD + ((i + 0.5) * (W - 2 * PAD)) / SHOW;
+const y = (v: number) => PAD + ((hi - v) / (hi - lo)) * (H - 2 * PAD);
+const rms = (a: number[]) => Math.sqrt(a.reduce((s, v) => s + v * v, 0) / a.length);
+const views = [16, 8, 4, 3, 2].map((bits) => {
+	const step = (hi - lo) / (2 ** bits - 1);
+	const q = bits === 16 ? w : w.map((v) => Math.round((v - lo) / step) * step + lo);
+	return { bits, y: q.slice(0, SHOW).map((v) => +y(v).toFixed(1)), levels: 2 ** bits, grid: bits <= 4 ? Array.from({ length: 2 ** bits }, (_, i) => +y(lo + i * step).toFixed(1)) : [],
+		error: (100 * rms(w.map((v, i) => v - q[i]))) / rms(w), third: q[2] };
+});
+const start = 2;
+const text = (v: (typeof views)[number]) => v.bits === 16 ? `The original. The third number is ${w[2].toFixed(4)}.`
+	: `${v.levels} possible values. The third number, ${w[2].toFixed(4)}, becomes ${v.third.toFixed(4)}. A typical number moves by ${v.error < 1 ? v.error.toFixed(1) : Math.round(v.error)}% of its usual size.`;
+---
+
+<figure class="rw theme-light" data-round={JSON.stringify(views.map((v) => ({ y: v.y, grid: v.grid, text: text(v) })))}>
+	<figcaption class="rw-eyebrow">Interactive · 24 real numbers from inside Qwen3-4B</figcaption>
+	<div class="rw-tabs" role="group" aria-label="Bits per number">
+		{views.map((v, i) => <button type="button" data-i={i} aria-pressed={i === start ? 'true' : 'false'}>{v.bits} bits</button>)}
+	</div>
+	<svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Each number before and after rounding">
+		<g data-grid>{views[start].grid.map((g) => <line x1="0" x2={W} y1={g} y2={g} />)}</g>
+		{w.slice(0, SHOW).map((v, i) => <line class="rw-move" x1={x(i)} x2={x(i)} y1={y(v)} y2={views[start].y[i]} data-move />)}
+		{w.slice(0, SHOW).map((v, i) => <circle class="rw-was" cx={x(i)} cy={y(v)} r="5" />)}
+		{w.slice(0, SHOW).map((_, i) => <circle class="rw-now" cx={x(i)} cy={views[start].y[i]} r="4" data-now />)}
+	</svg>
+	<div class="rw-key"><span><i class="rw-k1"></i>original</span><span><i class="rw-k2"></i>after rounding</span><span><i class="rw-k3"></i>values it can use</span></div>
+	<p class="rw-out" aria-live="polite" data-out>{text(views[start])}</p>
+	<p class="rw-note">Weights from layer 17. Rounding uses one range per 128 numbers, like the INT4 file in this post. FP8 spaces its 256 values differently, closer together near zero.</p>
+</figure>
+
+<style is:global>
+	.rw { margin: 2.4em 0; padding: 20px 20px 14px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 14px; line-height: 1.5; }
+	.rw-eyebrow { margin-bottom: 12px; font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.rw-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+	.rw-tabs button { padding: 8px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: transparent; color: var(--ink-soft); font: 500 12px/1.2 var(--font-mono); cursor: pointer; }
+	.rw-tabs button[aria-pressed='true'] { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+	.rw svg { display: block; width: 100%; height: auto; }
+	.rw [data-grid] line { stroke: #dfe4e1; stroke-width: 1; }
+	.rw-move { stroke: #e07b1a; stroke-width: 2; }
+	.rw-was { fill: #fff; stroke: #7d8883; stroke-width: 1.5; }
+	.rw-now { fill: #257de0; }
+	.rw-key { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 10px; font-size: 12.5px; }
+	.rw-key span { display: inline-flex; align-items: center; gap: 6px; }
+	.rw-key i { width: 11px; height: 11px; border-radius: 50%; }
+	.rw-k1 { border: 1.5px solid #7d8883; }
+	.rw-k2 { background: #257de0; }
+	.rw-key .rw-k3 { width: 16px; height: 0; border-top: 2px solid #c9d1cd; border-radius: 0; }
+	.rw .rw-out { min-height: 3em; margin: 10px 0 0; }
+	.rw .rw-note { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
+	@media (max-width: 640px) { .rw { padding: 14px 12px 10px; } .rw .rw-out { min-height: 4.5em; } }
+</style>
+
+<script>
+	for (const fig of document.querySelectorAll<HTMLElement>('[data-round]')) {
+		const views = JSON.parse(fig.dataset.round!);
+		const tabs = [...fig.querySelectorAll<HTMLElement>('[data-i]')];
+		tabs.forEach((b, i) => b.addEventListener('click', () => {
+			tabs.forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+			fig.querySelectorAll('[data-now]').forEach((c, k) => c.setAttribute('cy', views[i].y[k]));
+			fig.querySelectorAll('[data-move]').forEach((l, k) => l.setAttribute('y2', views[i].y[k]));
+			fig.querySelector('[data-grid]')!.replaceChildren(...views[i].grid.map((g: number) => {
+				const l = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+				for (const [k, v] of [['x1', 0], ['x2', 640], ['y1', g], ['y2', g]]) l.setAttribute(String(k), String(v));
+				return l;
+			}));
+			fig.querySelector('[data-out]')!.textContent = views[i].text;
+		}));
+	}
+</script>

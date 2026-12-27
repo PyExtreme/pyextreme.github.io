@@ -1,0 +1,101 @@
+---
+// Measured tokens per second against users for the three model formats, with a 16-bit or an 8-bit cache.
+import fit from '../../data/blog/fit.json';
+
+type Row = [users: number, rate: number, ttft: number, evicted: number];
+const runs = fit.measured as unknown as Record<string, Row[]>;
+const formats = [
+	{ id: 'bf16', name: '16-bit', color: '#257de0' },
+	{ id: 'int4', name: 'INT4', color: '#e07b1a' },
+	{ id: 'fp8', name: 'FP8', color: '#118161' },
+];
+const views = [{ label: '16-bit cache', tail: '' }, { label: '8-bit cache', tail: '-kv8' }].map((v) => ({ ...v, series: formats.map((f) => ({ ...f, rows: runs[f.id + v.tail] })) }));
+const users = [1, 8, 32, 64, 128, 192, 256];
+const W = 640, H = 300, L = 44, R = 66, T = 14, B = 40, MAX = 800;
+const x = (n: number) => L + (Math.log2(n) / 8) * (W - L - R);
+const y = (v: number) => H - B - (v / MAX) * (H - T - B);
+// End labels, pushed apart so they never overlap.
+const labels = (series: (typeof views)[number]['series']) => {
+	const out = series.map((s) => { const [n, v] = s.rows[s.rows.length - 1]; return { name: s.name, x: x(n) + 10, y: y(v) + 4 }; }).sort((a, b) => a.y - b.y);
+	out.forEach((l, i) => { if (i) l.y = Math.max(l.y, out[i - 1].y + 15); });
+	return out;
+};
+const wait = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
+---
+
+<figure class="ww theme-light" data-who-wins>
+	<figcaption class="ww-eyebrow">Interactive · measured tokens per second, whole GPU</figcaption>
+	<div class="ww-tabs" role="group" aria-label="Cache format">
+		{views.map((v, i) => <button type="button" data-view={i} aria-pressed={i === 0 ? 'true' : 'false'}>{v.label}</button>)}
+	</div>
+	<div class="ww-key">{formats.map((m) => <span><i style={`background:${m.color}`}></i>{m.name} model</span>)}</div>
+	{views.map((v, i) => (
+		<div class="ww-view" data-panel={i} hidden={i !== 0}>
+			<div class="ww-plot">
+				<svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Tokens per second by number of users with a ${v.label}. The table below has the numbers.`}>
+					{[0, 200, 400, 600, 800].map((t) => <g><line class="ww-grid" x1={L} x2={W - R} y1={y(t)} y2={y(t)} /><text class="ww-tick" x={L - 8} y={y(t) + 4} text-anchor="end">{t}</text></g>)}
+					{users.filter((n) => n !== 192).map((n) => <text class="ww-tick" x={x(n)} y={H - B + 18} text-anchor="middle">{n}</text>)}
+					<text class="ww-tick" x={(L + W - R) / 2} y={H - 4} text-anchor="middle">people using it at once</text>
+					{v.series.map((m) => <path d={m.rows.map(([n, r], k) => `${k ? 'L' : 'M'}${x(n).toFixed(1)} ${y(r).toFixed(1)}`).join('')} fill="none" stroke={m.color} stroke-width="2" />)}
+					{v.series.map((m) => m.rows.map(([n, r]) => <circle cx={x(n)} cy={y(r)} r="5" fill={m.color} stroke="#fff" stroke-width="2" />))}
+					{labels(v.series).map((l) => <text class="ww-name" x={l.x} y={l.y}>{l.name}</text>)}
+					<line class="ww-cross" y1={T} y2={H - B} x1="0" x2="0" data-cross visibility="hidden" />
+					{users.filter((n) => v.series[0].rows.some((r) => r[0] === n)).map((n, k, all) => {
+						const lo = k ? (x(all[k - 1]) + x(n)) / 2 : x(n) - 20, hi = k < all.length - 1 ? (x(all[k + 1]) + x(n)) / 2 : x(n) + 20;
+						return <rect x={lo} y={T} width={hi - lo} height={H - T - B} fill="transparent" data-users={n} data-x={x(n)} data-text={v.series.map((m) => { const r = m.rows.find((q) => q[0] === n)!; return `${m.name}: ${r[1]} tokens/s, first word ${wait(r[2])}`; }).join('\n')} />;
+					})}
+				</svg>
+				<div class="ww-tip" data-tip hidden></div>
+			</div>
+			<details><summary>The same numbers as a table</summary>
+				<table><thead><tr><th>People</th>{v.series.map((m) => <th>{m.name}</th>)}</tr></thead>
+				<tbody>{v.series[0].rows.map(([n], k) => <tr><td>{n}</td>{v.series.map((m) => <td>{m.rows[k][1]}</td>)}</tr>)}</tbody></table>
+			</details>
+		</div>
+	))}
+	<p class="ww-note">Same workload as Part 1: 1,000 tokens in, 200 out. Each level was run once.</p>
+</figure>
+
+<style is:global>
+	.ww { margin: 2.4em 0; padding: 20px 20px 14px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 14px; line-height: 1.45; }
+	.ww-eyebrow { margin-bottom: 12px; font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.ww-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+	.ww-tabs button { padding: 8px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: transparent; color: var(--ink-soft); font: 500 12px/1.2 var(--font-mono); cursor: pointer; }
+	.ww-tabs button[aria-pressed='true'] { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+	.ww-key { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-bottom: 8px; font-size: 12.5px; }
+	.ww-key span { display: inline-flex; align-items: center; gap: 6px; }
+	.ww-key i { width: 14px; height: 3px; border-radius: 2px; }
+	.ww-plot { position: relative; }
+	.ww svg { display: block; width: 100%; height: auto; }
+	.ww-grid { stroke: #e6eae8; }
+	.ww-tick { fill: var(--muted); font: 400 11px var(--font-mono); }
+	.ww-name { fill: var(--ink); font: 600 12px var(--font-sans); }
+	.ww-cross { stroke: #7d8883; }
+	.ww-tip { position: absolute; top: 8px; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 6px; background: #fff; font-size: 12.5px; white-space: pre; pointer-events: none; }
+	.ww details { margin-top: 8px; font-size: 13px; }
+	.ww summary { cursor: pointer; }
+	.ww .ww-note { margin: 10px 0 0; color: var(--muted); font-size: 13px; }
+	@media (max-width: 640px) { .ww { padding: 14px 12px 10px; } .ww-tick { font-size: 15px; } .ww-name { font-size: 15px; } }
+</style>
+
+<script>
+	for (const fig of document.querySelectorAll<HTMLElement>('[data-who-wins]')) {
+		const tabs = [...fig.querySelectorAll<HTMLElement>('[data-view]')], panels = [...fig.querySelectorAll<HTMLElement>('[data-panel]')];
+		tabs.forEach((b, i) => b.addEventListener('click', () => {
+			tabs.forEach((t) => t.setAttribute('aria-pressed', String(t === b)));
+			panels.forEach((p, k) => (p.hidden = k !== i));
+		}));
+		for (const panel of panels) {
+			const tip = panel.querySelector<HTMLElement>('[data-tip]')!, cross = panel.querySelector('[data-cross]')!;
+			panel.querySelectorAll<SVGRectElement>('[data-users]').forEach((r) => r.addEventListener('pointerenter', () => {
+				const cx = Number(r.dataset.x);
+				cross.setAttribute('x1', String(cx)); cross.setAttribute('x2', String(cx)); cross.setAttribute('visibility', 'visible');
+				tip.textContent = `${r.dataset.users} ${r.dataset.users === '1' ? 'person' : 'people'}\n${r.dataset.text}`;
+				tip.hidden = false;
+				const box = tip.parentElement!.clientWidth, at = (cx / 640) * box;
+				tip.style.left = `${Math.max(0, at > box / 2 ? at - tip.offsetWidth - 12 : at + 12)}px`;
+			}));
+			panel.querySelector('svg')!.addEventListener('pointerleave', () => { tip.hidden = true; cross.setAttribute('visibility', 'hidden'); });
+		}
+	}
+</script>
