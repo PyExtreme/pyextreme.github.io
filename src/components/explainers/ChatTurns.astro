@@ -1,0 +1,102 @@
+---
+// Measured: each later turn of four real chats, split into what the cache supplied and what was computed.
+import data from '../../data/blog/last-answer.json';
+
+type Row = { script: string; turn: number; prompt: number; cached: number; reread: number; ttft_ms: number };
+const chat = data.chat as unknown as Record<string, { rows: Row[] }>;
+const ways = [
+	{ id: 'think', label: 'Thinking on' },
+	{ id: 'nothink', label: 'Thinking off' },
+	{ id: 'think-kept', label: 'On, history as written' },
+	{ id: 'nothink-kept', label: 'Off, history as written' },
+];
+const scripts = [
+	{ id: 'trip', label: 'Trip plan' },
+	{ id: 'code', label: 'Code' },
+	{ id: 'money', label: 'Budget sums' },
+	{ id: 'explain', label: 'Explaining' },
+];
+// One scale for each chat: the longest prompt any of the four ways reached in it.
+const longest = Object.fromEntries(scripts.map((s) => [s.id, Math.max(...ways.flatMap((w) => chat[w.id].rows.filter((r) => r.script === s.id).map((r) => r.prompt)))]));
+const fmt = (n: number) => n.toLocaleString('en-US');
+const panels = scripts.flatMap((s) => ways.map((w) => {
+	const rows = chat[w.id].rows.filter((r) => r.script === s.id).map((r) => {
+		// A kept history "re-reads" only the two tokens that close the answer, so fold those into the new message.
+		const reread = r.reread > 2 ? Math.min(r.reread, r.prompt - r.cached) : 0;
+		return { ...r, reread, rest: r.prompt - r.cached - reread };
+	});
+	const prompt = rows.reduce((a, r) => a + r.prompt, 0), computed = rows.reduce((a, r) => a + r.prompt - r.cached, 0);
+	return { key: `${s.id}:${w.id}`, rows, share: Math.round((100 * computed) / prompt), pct: (n: number) => `${((100 * n) / longest[s.id]).toFixed(2)}%` };
+}));
+---
+
+<figure class="ct theme-light" data-chat-turns>
+	<figcaption class="ct-eyebrow">Interactive · measured on the L4, one chat at a time</figcaption>
+	<div class="ct-controls">
+		<div class="ct-group" role="group" aria-label="Chat">{scripts.map((s, i) => <button type="button" data-key="script" data-value={s.id} aria-pressed={i === 0 ? 'true' : 'false'}>{s.label}</button>)}</div>
+		<div class="ct-group" role="group" aria-label="How the history is sent">{ways.map((w, i) => <button type="button" data-key="way" data-value={w.id} aria-pressed={i === 0 ? 'true' : 'false'}>{w.label}</button>)}</div>
+	</div>
+	<div class="ct-key"><span><i class="ct-cached"></i>from cache</span><span><i class="ct-reread"></i>previous answer, computed again</span><span><i class="ct-rest"></i>new message</span></div>
+	{panels.map((p, i) => (
+		<div class="ct-view" data-view={p.key} hidden={i !== 0}>
+			<div class="ct-table" role="table" aria-label="Prompt tokens by turn">
+				<div class="ct-row ct-hd" role="row"><span role="columnheader">Turn</span><span role="columnheader">The prompt, in tokens</span><span role="columnheader">Prompt</span><span role="columnheader">Computed</span><span role="columnheader">First token</span></div>
+				{p.rows.map((r) => (
+					<div class="ct-row" role="row">
+						<span role="cell">{r.turn}</span>
+						<div class="ct-bar" role="cell" title={`From cache: ${fmt(r.cached)}\nPrevious answer, computed again: ${fmt(r.reread)}\nNew message: ${fmt(r.rest)}`}>
+							<i class="ct-cached" style={`width:${p.pct(r.cached)}`}></i><i class="ct-reread" style={`width:${p.pct(r.reread)}`}></i><i class="ct-rest" style={`width:${p.pct(r.rest)}`}></i>
+						</div>
+						<span role="cell">{fmt(r.prompt)}</span>
+						<span role="cell">{fmt(r.prompt - r.cached)}</span>
+						<strong role="cell">{r.ttft_ms} ms</strong>
+					</div>
+				))}
+			</div>
+			<p class="ct-out"><strong>{p.share}%</strong> of the prompt tokens in turns 2 to 6 were computed.</p>
+		</div>
+	))}
+	<p class="ct-note">The four ways of one chat share a scale. "New message" includes up to 63 tokens that vLLM computes again because it reuses whole blocks of 64. Each chat was run once.</p>
+</figure>
+
+<style is:global>
+	.ct { margin: 2.4em 0; padding: 20px 20px 14px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 14px; line-height: 1.45; }
+	.ct-eyebrow { margin-bottom: 12px; font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.ct-controls { display: grid; gap: 8px; margin-bottom: 14px; }
+	.ct-group { display: flex; flex-wrap: wrap; gap: 8px; }
+	.ct-group button { padding: 8px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: transparent; color: var(--ink-soft); font: 500 12px/1.2 var(--font-mono); cursor: pointer; }
+	.ct-group button[aria-pressed='true'] { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+	.ct-key { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-bottom: 14px; font-size: 12.5px; }
+	.ct-key span { display: inline-flex; align-items: center; gap: 6px; }
+	.ct-key i { width: 12px; height: 12px; border-radius: 2px; }
+	.ct-row { display: grid; grid-template-columns: 34px minmax(0, 1fr) 54px 70px 76px; gap: 10px; align-items: center; margin-bottom: 10px; text-align: right; font-variant-numeric: tabular-nums; }
+	.ct-row > :first-child { font-weight: 600; text-align: left; }
+	.ct-hd { color: var(--muted); font-size: 12px; }
+	.ct-hd > :first-child { font-weight: 400; }
+	.ct-hd > :nth-child(2) { text-align: left; }
+	.ct-bar { display: flex; height: 18px; }
+	.ct-bar i { height: 100%; }
+	.ct-bar i:last-of-type { border-radius: 0 4px 4px 0; }
+	.ct-cached { background: #9fd3bd; }
+	.ct-reread { background: #e07b1a; }
+	.ct-rest { background: #8fa3cc; }
+	.ct-out { margin: 4px 0 0; font-size: 15px; }
+	.ct .ct-note { margin: 10px 0 0; color: var(--muted); font-size: 13px; }
+	@media (max-width: 640px) {
+		.ct { padding: 14px 12px 10px; }
+		.ct-row { grid-template-columns: 26px minmax(0, 1fr) 62px 62px; gap: 8px; font-size: 13px; }
+		.ct-row > :nth-child(3) { display: none; }
+	}
+</style>
+
+<script>
+	for (const fig of document.querySelectorAll<HTMLElement>('[data-chat-turns]')) {
+		const buttons = [...fig.querySelectorAll<HTMLElement>('[data-key]')], views = [...fig.querySelectorAll<HTMLElement>('[data-view]')];
+		const state: Record<string, string> = { script: buttons.find((b) => b.dataset.key === 'script')!.dataset.value!, way: buttons.find((b) => b.dataset.key === 'way')!.dataset.value! };
+		buttons.forEach((b) => b.addEventListener('click', () => {
+			state[b.dataset.key!] = b.dataset.value!;
+			buttons.forEach((x) => x.setAttribute('aria-pressed', String(state[x.dataset.key!] === x.dataset.value)));
+			views.forEach((v) => (v.hidden = v.dataset.view !== `${state.script}:${state.way}`));
+		}));
+	}
+</script>

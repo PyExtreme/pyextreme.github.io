@@ -1,0 +1,79 @@
+---
+// Measured wait for the first token of the next turn, by the length of the previous answer. Random tokens, one user.
+import data from '../../data/blog/last-answer.json';
+
+type Cell = { history: number; answer: number; kind: string; ttft_ms: number; min_ms: number; max_ms: number };
+const cells = data.sweep as Cell[];
+const histories = [...new Set(cells.map((c) => c.history))].sort((a, b) => a - b);
+const answers = [...new Set(cells.map((c) => c.answer))].sort((a, b) => a - b);
+const kinds = [
+	{ id: 'rerendered', name: 'Answer rendered again', color: '#e07b1a' },
+	{ id: 'kept', name: 'History as written', color: '#118161' },
+];
+const W = 640, H = 300, L = 52, R = 24, T = 18, B = 42;
+const MAX = Math.ceil(Math.max(...cells.map((c) => c.max_ms)) / 500) * 500;
+const lo = Math.log2(answers[0]), hi = Math.log2(answers[answers.length - 1]);
+const x = (n: number) => L + ((Math.log2(n) - lo) / (hi - lo)) * (W - L - R);
+const y = (v: number) => H - B - (v / MAX) * (H - T - B);
+const ticks = Array.from({ length: MAX / 500 + 1 }, (_, i) => i * 500);
+const fmt = (n: number) => n.toLocaleString('en-US');
+const views = histories.map((h) => ({
+	h,
+	series: kinds.map((k) => ({ ...k, rows: answers.map((a) => cells.find((c) => c.history === h && c.answer === a && c.kind === k.id)!) })),
+}));
+---
+
+<figure class="rc theme-light" data-reread-cost>
+	<figcaption class="rc-eyebrow">Interactive · measured wait for the first token of the next turn, in milliseconds</figcaption>
+	<div class="rc-tabs" role="group" aria-label="Tokens of earlier conversation">
+		{views.map((v, i) => <button type="button" data-view={i} aria-pressed={i === 0 ? 'true' : 'false'}>{fmt(v.h)} tokens of earlier chat</button>)}
+	</div>
+	<div class="rc-key">{kinds.map((k) => <span><i style={`background:${k.color}`}></i>{k.name}</span>)}</div>
+	{views.map((v, i) => (
+		<div data-panel={i} hidden={i !== 0}>
+			<svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Wait for the first token by length of the previous answer, with ${fmt(v.h)} tokens of earlier chat. The table below has the numbers.`}>
+				{ticks.map((t) => <g><line class="rc-grid" x1={L} x2={W - R} y1={y(t)} y2={y(t)} /><text class="rc-tick" x={L - 8} y={y(t) + 4} text-anchor="end">{fmt(t)}</text></g>)}
+				{answers.map((a) => <text class="rc-tick" x={x(a)} y={H - B + 18} text-anchor="middle">{fmt(a)}</text>)}
+				<text class="rc-tick" x={(L + W - R) / 2} y={H - 4} text-anchor="middle">tokens in the previous answer</text>
+				{v.series.map((s) => <path d={s.rows.map((r, k) => `${k ? 'L' : 'M'}${x(r.answer).toFixed(1)} ${y(r.ttft_ms).toFixed(1)}`).join('')} fill="none" stroke={s.color} stroke-width="2" />)}
+				{v.series.map((s) => s.rows.map((r) => <line x1={x(r.answer)} x2={x(r.answer)} y1={y(r.min_ms)} y2={y(r.max_ms)} stroke={s.color} stroke-width="5" stroke-linecap="round" opacity="0.35" />))}
+				{v.series.map((s) => s.rows.map((r) => <circle cx={x(r.answer)} cy={y(r.ttft_ms)} r="5" fill={s.color} stroke="#fff" stroke-width="2" />))}
+				{v.series[0].rows.map((r, k) => <text class="rc-val" x={x(r.answer) - (k === answers.length - 1 ? 10 : 0)} y={y(r.ttft_ms) - 12} text-anchor={k === answers.length - 1 ? 'end' : 'middle'}>{fmt(Math.round(r.ttft_ms))}</text>)}
+			</svg>
+			<details><summary>The same numbers as a table</summary>
+				<table><thead><tr><th>Previous answer</th>{v.series.map((s) => <th>{s.name}</th>)}</tr></thead>
+				<tbody>{answers.map((a, k) => <tr><td>{fmt(a)} tokens</td>{v.series.map((s) => <td>{s.rows[k].ttft_ms} ms ({s.rows[k].min_ms} to {s.rows[k].max_ms})</td>)}</tr>)}</tbody></table>
+			</details>
+		</div>
+	))}
+	<p class="rc-note">Each point is the median of 10 runs, and the pale bar behind it runs from the fastest to the slowest. The new message is 64 tokens.</p>
+</figure>
+
+<style is:global>
+	.rc { margin: 2.4em 0; padding: 20px 20px 14px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 14px; line-height: 1.45; }
+	.rc-eyebrow { margin-bottom: 12px; font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.rc-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+	.rc-tabs button { padding: 8px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: transparent; color: var(--ink-soft); font: 500 12px/1.2 var(--font-mono); cursor: pointer; }
+	.rc-tabs button[aria-pressed='true'] { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+	.rc-key { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-bottom: 8px; font-size: 12.5px; }
+	.rc-key span { display: inline-flex; align-items: center; gap: 6px; }
+	.rc-key i { width: 14px; height: 3px; border-radius: 2px; }
+	.rc svg { display: block; width: 100%; height: auto; }
+	.rc-grid { stroke: #e6eae8; }
+	.rc-tick { fill: var(--muted); font: 400 11px var(--font-mono); }
+	.rc-val { fill: var(--ink); font: 600 12px var(--font-sans); }
+	.rc details { margin-top: 8px; font-size: 13px; }
+	.rc summary { cursor: pointer; }
+	.rc .rc-note { margin: 10px 0 0; color: var(--muted); font-size: 13px; }
+	@media (max-width: 640px) { .rc { padding: 14px 12px 10px; } .rc-tick { font-size: 15px; } .rc-val { font-size: 15px; } }
+</style>
+
+<script>
+	for (const fig of document.querySelectorAll<HTMLElement>('[data-reread-cost]')) {
+		const tabs = [...fig.querySelectorAll<HTMLElement>('[data-view]')], panels = [...fig.querySelectorAll<HTMLElement>('[data-panel]')];
+		tabs.forEach((b, i) => b.addEventListener('click', () => {
+			tabs.forEach((t) => t.setAttribute('aria-pressed', String(t === b)));
+			panels.forEach((p, k) => (p.hidden = k !== i));
+		}));
+	}
+</script>

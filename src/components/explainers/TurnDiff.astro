@@ -1,0 +1,104 @@
+---
+// What the server holds after it writes answer 1, against the prompt that arrives for turn 2, for Qwen3's chat template.
+type Part = { id: string; text: string; w: number; code?: boolean };
+const P: Record<string, Part> = {
+	head: { id: 'head', text: 'Rules and question 1', w: 6 },
+	open: { id: 'open', text: 'assistant', w: 2.4, code: true },
+	think: { id: 'think', text: '<think> thinking </think>', w: 6.4, code: true },
+	empty: { id: 'empty', text: '<think></think>', w: 3.6, code: true },
+	answer: { id: 'answer', text: 'Answer 1', w: 4 },
+	q2: { id: 'q2', text: 'Question 2', w: 3 },
+};
+const pick = (ids: string) => ids.split(' ').map((id) => P[id]);
+const views = [
+	{ thinking: 'on', history: 'template', held: 'head open think answer', next: 'head open answer q2 open',
+		say: 'The match ends after "assistant". The server wrote its thinking there, and the new prompt has the answer there. Answer 1 is computed again. The thinking and the first copy of the answer stay in the cache, and no later prompt can use them.' },
+	{ thinking: 'off', history: 'template', held: 'head open empty answer', next: 'head open answer q2 open empty',
+		say: 'Thinking is off and the same thing happens. The server\'s copy has an empty think block in front of the answer, four tokens long. The new prompt leaves it out, and Answer 1 is computed again.' },
+	{ thinking: 'on', history: 'written', held: 'head open think answer', next: 'head open think answer q2 open',
+		say: 'Everything the server wrote comes back unchanged, and only the new question is computed. The price is that the thinking is now part of every later prompt.' },
+	{ thinking: 'off', history: 'written', held: 'head open empty answer', next: 'head open empty answer q2 open empty',
+		say: 'The four tokens are back in place and the whole history matches. Only the new question is computed.' },
+].map((v) => {
+	const held = pick(v.held), next = pick(v.next);
+	let same = 0;
+	while (same < held.length && same < next.length && held[same].id === next[same].id) same++;
+	return {
+		...v,
+		held: held.map((p, i) => ({ ...p, state: i < same ? 'hit' : 'unused' })),
+		next: next.map((p, i) => ({ ...p, state: i < same ? 'hit' : p.id === 'answer' ? 'miss' : 'new' })),
+	};
+});
+const groups = [
+	{ key: 'thinking', label: 'Thinking', options: [['on', 'On'], ['off', 'Off']] },
+	{ key: 'history', label: 'History is sent back', options: [['template', 'The usual way'], ['written', 'As the server wrote it']] },
+];
+---
+
+<figure class="td theme-light" data-turn-diff>
+	<figcaption class="td-eyebrow">Interactive · the second turn of a chat with Qwen3</figcaption>
+	<div class="td-controls">
+		{groups.map((g) => (
+			<div class="td-group" role="group" aria-label={g.label}>
+				<span>{g.label}</span>
+				{g.options.map(([value, text], i) => <button type="button" data-key={g.key} data-value={value} aria-pressed={i === 0 ? 'true' : 'false'}>{text}</button>)}
+			</div>
+		))}
+	</div>
+	{views.map((v, i) => (
+		<div class="td-view" data-view={`${v.thinking}-${v.history}`} hidden={i !== 0}>
+			{[{ title: 'In the cache after turn 1', parts: v.held }, { title: 'The prompt for turn 2', parts: v.next }].map((row) => (
+				<div class="td-row">
+					<p>{row.title}</p>
+					<div class="td-parts">
+						{row.parts.map((p) => <span class:list={['td-part', { 'td-code': p.code }]} data-state={p.state} style={`flex-grow:${p.w}`}>{p.text}</span>)}
+					</div>
+				</div>
+			))}
+			<p class="td-out">{v.say}</p>
+		</div>
+	))}
+	<div class="td-key"><span data-state="hit">from cache</span><span data-state="miss">same text, computed again</span><span data-state="new">new</span><span data-state="unused">cached, never used again</span></div>
+	<p class="td-note">An illustration of what the template does, not a measurement. The boxes are not to scale.</p>
+</figure>
+
+<style is:global>
+	.td { margin: 2.4em 0; padding: 20px 20px 14px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--ink); font-size: 15px; line-height: 1.5; }
+	.td-eyebrow { margin-bottom: 12px; font: 500 11px/1.4 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+	.td-controls { display: flex; flex-wrap: wrap; gap: 10px 24px; margin-bottom: 18px; }
+	.td-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+	.td-group > span { color: var(--muted); font-size: 13px; }
+	.td-group button { padding: 8px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: transparent; color: var(--ink-soft); font: 500 12px/1.2 var(--font-mono); cursor: pointer; }
+	.td-group button[aria-pressed='true'] { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+	.td-row { margin-bottom: 12px; }
+	.td-row > p { margin: 0 0 4px; color: var(--muted); font-size: 12.5px; }
+	.td-parts { display: flex; gap: 4px; }
+	.td-part { flex: 1 1 0; min-width: 0; padding: 10px 6px; border: 2px solid transparent; border-radius: 4px; color: var(--ink); font: 500 12px/1.3 var(--font-sans); text-align: center; overflow-wrap: anywhere; }
+	.td-code { font: 500 11.5px/1.3 var(--font-mono); }
+	.td [data-state='hit'] { background: #cfe8dc; }
+	.td [data-state='miss'] { background: #fff; border: 2px dashed #d08a4e; }
+	.td [data-state='new'] { background: #e8ecf5; }
+	.td [data-state='unused'] { background: #f1f2f1; color: var(--muted); border: 2px dotted var(--line-strong); }
+	.td-out { margin: 4px 0 0; min-height: 4.5em; }
+	.td-key { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 8px; font-size: 12.5px; }
+	.td-key span { padding: 1px 8px; border: 2px solid transparent; border-radius: 4px; }
+	.td .td-note { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
+	@media (max-width: 640px) {
+		.td { padding: 14px 12px 10px; }
+		.td-parts { flex-wrap: wrap; }
+		.td-part { flex-basis: 30%; }
+		.td-out { min-height: 0; }
+	}
+</style>
+
+<script>
+	for (const fig of document.querySelectorAll<HTMLElement>('[data-turn-diff]')) {
+		const buttons = [...fig.querySelectorAll<HTMLElement>('[data-key]')], views = [...fig.querySelectorAll<HTMLElement>('[data-view]')];
+		const state: Record<string, string> = { thinking: 'on', history: 'template' };
+		buttons.forEach((b) => b.addEventListener('click', () => {
+			state[b.dataset.key!] = b.dataset.value!;
+			buttons.forEach((x) => x.setAttribute('aria-pressed', String(state[x.dataset.key!] === x.dataset.value)));
+			views.forEach((v) => (v.hidden = v.dataset.view !== `${state.thinking}-${state.history}`));
+		}));
+	}
+</script>

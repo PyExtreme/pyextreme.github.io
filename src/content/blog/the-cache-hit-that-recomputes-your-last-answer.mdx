@@ -1,0 +1,318 @@
+---
+title: "The cache hit that still recomputes your last answer"
+description: "A chat server still holds the answer it wrote a moment ago. On a model that thinks before it answers, the next turn computes that answer again. In my chats, 28% of the prompt tokens after the first turn were recomputed. Why the chat template causes it, three things that don't fix it, and what it costs on one GPU."
+lede: "In a chat with Qwen3, the server computed its own previous answer again on every turn. After the first turn, 28% of the prompt tokens were recomputed, and three quarters of those were that answer. Turning thinking off didn't stop it. Keeping the thinking did, and it made a busy server 28% slower."
+date: "2026-12-31"
+tags: ["LLM inference", "Prefix caching", "Chat templates", "Reasoning models", "vLLM"]
+prerequisites: "Part 1 explains the cache this post is about. Every other term is explained here."
+draft: false
+---
+
+import TurnDiff from '../../components/explainers/TurnDiff.astro';
+import ChatTurns from '../../components/explainers/ChatTurns.astro';
+import RereadCost from '../../components/explainers/RereadCost.astro';
+
+You ask a model a question and it answers. You ask a follow-up. The server wrote that answer a second ago, and everything it computed for it is still in GPU memory. The second turn should cost almost nothing.
+
+On a model that thinks before it answers, the server computes its own last answer again. Flip the switches:
+
+<TurnDiff />
+
+**What I found**
+
+- With Qwen3's chat template, the cache hit on every turn ends where the previous answer begins. In four real chats, **27.6%** of the prompt tokens after turn 1 were computed again. Three quarters of that was the previous answer.
+- Turning thinking off didn't fix it: 27.4%. Four tokens that you never see break the match in the same place.
+- Sending the thinking back to the server didn't fix it. The template threw it away and built the same prompt, on 24 turns of 24.
+- One person with short answers can't feel it. The first token came after 76 ms, against 74 ms with a perfect cache hit. After an 8,192-token answer it was 1.8 seconds against 57 ms.
+- Keeping the thinking in the chat removed the recompute and cost more than it saved. With 28 chats on the GPU it ran out of cache and wrote 28% fewer tokens per second.
+- With thinking off, putting the four tokens back was a small win: 4 to 5% more tokens per second, and the first token of a later turn in 237 ms where it had been 414.
+
+## Before you start
+
+- **Turn**: one message from you and one answer from the model.
+- **Chat template**: the model reads one long string of text. The template is a small program, shipped with the model, that turns your list of messages into that string.
+- **Thinking**: some models write notes to themselves before the answer, between `<think>` and `</think>`. Most apps hide them.
+- **Prefix cache**: the server keeps what it computed for a prompt. If the next prompt starts with exactly the same tokens, that part is reused. [Part 1](/blog/what-a-gpu-does-with-your-prompt/) measured it: 64 ms for a repeated 16,000-token prompt, and 3.7 seconds when its first token changed.
+
+The setup is the same as in Parts 1 and 2: Qwen3-4B on one NVIDIA L4 with vLLM 0.36.0. I added `--reasoning-parser qwen3`, which separates the thinking from the answer in the response.
+
+## A chat is one prompt that keeps growing
+
+The server has no memory of your chat. On every turn, your app sends the whole conversation again, and the template turns it into one string. This is turn 1:
+
+```text
+<|im_start|>system
+You are a helpful assistant.<|im_end|>
+<|im_start|>user
+Plan three days in Lisbon.<|im_end|>
+<|im_start|>assistant
+```
+
+The model continues from there:
+
+```text
+<think>
+Three days in March. Keep it simple, one area per day.
+</think>
+
+Day 1: Alfama and the castle. Day 2: Belém. Day 3: Sintra.<|im_end|>
+```
+
+All of it is in the cache now, the prompt and every token the model wrote after it. The cache doesn't care who wrote a token.
+
+## What comes back is not what it wrote
+
+Your app shows you the answer and keeps it. On turn 2 it sends the system prompt, your first question, that answer and your new question. The template builds this:
+
+```text
+<|im_start|>system
+You are a helpful assistant.<|im_end|>
+<|im_start|>user
+Plan three days in Lisbon.<|im_end|>
+<|im_start|>assistant
+Day 1: Alfama and the castle. Day 2: Belém. Day 3: Sintra.<|im_end|>
+<|im_start|>user
+I don't eat fish.<|im_end|>
+<|im_start|>assistant
+```
+
+The thinking is gone. Compare this with what the server holds. They agree up to the first `assistant` line. Then the cache has `<think>` and the new prompt has `Day`.
+
+Part 1 showed what one changed token does. Every block's fingerprint includes the blocks before it, and nothing after the change can be reused. The answer text is word for word what the server wrote, and it is computed again anyway, because it now sits at a different place in the prompt.
+
+Qwen does this on purpose. Their [model card](https://huggingface.co/Qwen/Qwen3-4B#best-practices) says earlier turns should hold the final answer only, and that the template takes care of it. It keeps the conversation short, and it is how the model was trained. The recompute is the price.
+
+## Three things that don't fix it
+
+I checked these on my laptop first, with the model's own template and tokenizer. No GPU is needed to see where two prompts stop matching. The GPU run later agreed on every turn.
+
+**Sending the thinking back.** vLLM lets you attach the thinking to an earlier assistant message. The template ignores it for every turn before your latest question. I also tried pasting the raw `<think>` text into the message. The template cuts it out. All three prompts came out identical, byte for byte.
+
+**Turning thinking off.** With `enable_thinking: false`, the template ends the prompt with an empty think block, `<think>\n\n</think>\n\n`. That is four tokens, and the model writes its answer after them. On the next turn the history has the answer without those four tokens. The match ends at the same place.
+
+**Waiting for a longer chat.** It happens on every turn. Each new prompt reuses the previous prompt and computes the previous answer again.
+
+Here is turn 2 of a small chat on my laptop, counted in tokens. The answer text is mine and is 120 tokens long. vLLM reuses whole blocks of 64.
+
+| How turn 2 is built | Prompt | Matches the cache | Reused | Computed |
+|---|---|---|---|---|
+| Thinking on, answer sent back | 365 | 224 | 192 | 173 |
+| Thinking on, thinking sent back too | 365 | 224 | 192 | 173 |
+| Thinking off | 369 | 224 | 192 | 177 |
+| Thinking on, history as the server wrote it | 484 | 463 | 448 | 36 |
+| Thinking off, history as the server wrote it | 373 | 348 | 320 | 53 |
+
+The first three rows compute the 120-token answer again. The last two don't. To get them I built the prompt by hand: the old prompt, the exact tokens the server wrote, then the new question. No normal client does that.
+
+There is one case where the template does keep the thinking. While the model is calling tools and you haven't said anything new, its thinking stays in the prompt. It is dropped when your next message arrives. An agent that calls ten tools in a row reuses everything. The break comes when the person speaks again.
+
+## Somebody measured this before me
+
+The [Prefixwise](https://github.com/tejachavali/prefixwise) project ran 6-turn chats on an L4 and counted how much of each prompt was the previous answer, computed again. From their [run record](https://github.com/tejachavali/prefixwise/blob/main/experiments/e_template/runs/2026-11-09-colab-l4-models.md):
+
+| Model | Does the template send history back as written? | Prompt tokens that were the previous answer, recomputed |
+|---|---|---|
+| Qwen3-4B | no, it drops the thinking | 25% on vLLM, 36% on SGLang |
+| DeepSeek-R1 distill, 1.5B | no | 57% |
+| Qwen2.5-3B | yes | 0% |
+
+Those are their numbers, on vLLM 0.33.0. They show that the template decides this and the model family doesn't. Qwen2.5 has no thinking, and its template sends history back unchanged.
+
+A quarter of the prompt sounds expensive. But Part 1 found that this GPU reads a prompt about 200 times faster than it writes an answer. I wanted to know what the recompute costs in milliseconds and in users, and whether keeping the thinking is a better deal.
+
+## Four real chats
+
+I wrote four 6-turn chats: a trip plan, a small piece of code, some budget sums and an explanation. Each ran four ways, one at a time: the default, thinking off, and both again with history sent back exactly as the server wrote it.
+
+<ChatTurns />
+
+| | Prompt tokens computed, turns 2 to 6 | Of that, the previous answer | Average prompt at turn 6 | First token, turns 2 to 6 |
+|---|---|---|---|---|
+| Thinking on (default) | **27.6%** | 20.4% | 1,081 | 76 ms |
+| Thinking off | **27.4%** | 18.7% | 998 | 74 ms |
+| Thinking on, history as written | 2.8% | 0.1% | 3,067 | 74 ms |
+| Thinking off, history as written | 8.7% | 0.3% | 932 | 72 ms |
+
+The server's own count of cached tokens matched what the token ids predict on all 80 later turns. And on all 24 default turns, attaching the thinking gave the same token ids as leaving it out.
+
+The rest of the computed tokens are the new question and block rounding. vLLM reuses whole blocks of 64, and up to 63 matching tokens at the break are computed again.
+
+Two things stand out. The first-token times are almost the same. And keeping the thinking makes the turn-6 prompt 2.8 times longer. In the code chat it reached 4,279 tokens, against 1,527 by default.
+
+## What one person feels
+
+Almost nothing, with answers this short. The answers in my chats had a median of 126 tokens. Computing those again took a few milliseconds, on top of a floor of about 70 ms.
+
+With thinking on, it matters even less. The model thought for a median of 365 tokens before each answer, and the first word of the answer arrived after 12 seconds. Nobody can see 2 ms in that.
+
+Long answers are different. I put an answer of a fixed length in the cache and timed the next turn:
+
+<RereadCost />
+
+A re-rendered answer costs about 0.2 ms per token, and more when the chat before it is long. After a 2,048-token answer, the next turn waits 0.4 to 0.6 seconds. After 8,192 tokens it waits 1.8 to 2.4 seconds, on every turn. With history as written the wait stayed under 70 ms.
+
+Part 1 showed who else pays for that. While one long prompt is being read, everybody else's text on that GPU slows to a crawl.
+
+## A busy server
+
+Then I ran 16 and 28 chats at the same time, 6 turns each, with random tokens. The first prompt is 1,000 tokens and each answer is 200, as in Parts 1 and 2. Each later question is 64 tokens. With thinking on, the model writes 300 thinking tokens before each answer. Every setup ran 3 times, and no two runs of the same setup were more than 4 tokens per second apart.
+
+| | Tokens per second, 16 chats | Tokens per second, 28 chats | First token on a later turn, 16 chats | Cache in use, 28 chats |
+|---|---|---|---|---|
+| Thinking on (default) | 285 | **392** | 410 ms | 91% |
+| Thinking on, history as written | 254 | **281** | 259 ms | 100%, 7 evictions |
+| Thinking off | 276 | 370 | 414 ms | 82% |
+| Thinking off, history as written | 286 | 388 | **237 ms** | 82% |
+
+With thinking off, sending history as written gave 3.6% more tokens per second at 16 chats and 4.9% more at 28. The first token of a later turn came 43% sooner. One caveat on that last number: all my chats start together and take their turns in step, and their prompts arrive in bursts. Real traffic is more spread out, and the gap should be smaller.
+
+## Keeping the thinking is the wrong fix
+
+It looked like the obvious fix. Send the history back as written, thinking included, and the cache hit is nearly perfect. Only 2.8% of prompt tokens were computed in my chats.
+
+But every thinking token then stays in the chat for good, and each one takes 147 KB of cache (the sum is in [Part 2](/blog/will-it-fit-and-for-how-many-people/)). By the last turn of the load test, a chat that keeps its thinking holds 3,820 tokens of prompt. The default holds 2,320.
+
+At 28 chats that didn't fit. The cache filled, vLLM evicted 7 running requests in each of the 3 runs and computed them again, and the GPU wrote 281 tokens per second where the default wrote 392.
+
+At 16 chats everything fit, and it was still 11% slower. I had predicted no difference, and I was wrong. Part 1 has the reason: on every step, the GPU reads each user's cache. A chat that carries its old thinking has more to read, for every token it writes.
+
+The template drops the thinking for a reason. On this GPU, dropping it and paying for the recompute was the cheaper choice.
+
+## Four tokens
+
+With thinking off there is nothing to keep except the empty think block. Putting those four tokens back costs no memory worth counting, and it gave the 4 to 5% above.
+
+I got that result by building prompts by hand. A real server needs it in the template. This change does it. It replaces the two lines of [Qwen's template](https://huggingface.co/Qwen/Qwen3-4B/blob/main/tokenizer_config.json) that write an earlier answer:
+
+```diff
+-{{- '<|im_start|>' + message.role + '\n' + content }}
++{{- '<|im_start|>' + message.role + '\n' + ('<think>\n\n</think>\n\n' if enable_thinking is defined and enable_thinking is false else '') + content }}
+```
+
+Save the changed template to a file and start vLLM with `--chat-template that-file.jinja`. On my laptop, the patched template gives prompts that start with the previous prompt plus the answer, token for token, and it leaves chats with thinking on unchanged.
+
+Two warnings. I have not run the patched template on a server. And the model was trained on histories without the empty block. I didn't test whether its answers change. Try it on your own questions before you rely on it.
+
+## The same bug one layer up
+
+A chat template is one thing that can rewrite old messages on their way back to the model. A router can do it too.
+
+[vLLM Semantic Router](https://github.com/vllm-project/semantic-router) sits between an app and the model and can shrink long tool outputs to save tokens. I found that once a session outgrew the context window, it shrank the same old tool output to a different size on every call. The amount it cut depended on how far over the window the request was, and that grows with every call.
+
+Each call sent fewer tokens, and the router counted a saving. But the old message was different every time, and the provider's prompt cache missed from that message onward. In my replay of a 32-call agent session, prefix reuse fell from 94% to between 64 and 67%, and the estimated input cost went from 135k to between 385k and 407k. That replay is synthetic, with fixed cache prices. I did not run it against a live provider.
+
+The fix is one condition. Only the newest message may be cut to an exact size, because nothing comes after it. Older messages shrink to a fixed target and come out the same on every call. It merged as [semantic-router #10038](https://github.com/vllm-project/semantic-router/pull/10038), and the [write-up is here](/open-source/semantic-router-9901/).
+
+**Check the cache on the second call, not the first.** A template, a router, a compressor, or a client that trims old messages can each change text the server has already seen. The first call can't show you that.
+
+## What to do about it
+
+**1. Find out if your model does this.** The check below takes a minute and no GPU.
+
+**2. If your answers are short, leave it alone.** One user can't feel it, and a busy server loses a few percent.
+
+**3. Don't keep the thinking to save the recompute.** It cost me 11% when the GPU had room and 28% when it didn't.
+
+**4. If thinking is off, the four-token patch is worth a try.** Test your own questions first.
+
+**5. If your answers are long, measure it.** Code and documents run to thousands of tokens. Every later turn pays about 0.2 ms for each of them. The other users on that GPU wait too.
+
+## Check your own model
+
+It asks one question: is the history your app sends back the same text the server wrote?
+
+```python
+from transformers import AutoTokenizer
+
+def history_matches(model, wrote, answer):
+    tok = AutoTokenizer.from_pretrained(model)
+    first = [{"role": "user", "content": "Hi"}]
+    turn1 = tok.apply_chat_template(first, add_generation_prompt=True, tokenize=False)
+    turn2 = tok.apply_chat_template(
+        first + [{"role": "assistant", "content": answer}, {"role": "user", "content": "Bye"}],
+        add_generation_prompt=True, tokenize=False)
+    return turn2.startswith(turn1 + wrote)
+
+print(history_matches("Qwen/Qwen3-4B", "<think>\nSay hello.\n</think>\n\nHello!", "Hello!"))  # False
+print(history_matches("Qwen/Qwen2.5-3B-Instruct", "Hello!", "Hello!"))                         # True
+```
+
+On a running server, compare two numbers on turn 2. `cached_tokens` should be close to the previous turn's `prompt_tokens` plus its `completion_tokens`. If it is close to `prompt_tokens` alone, the answer is being computed again.
+
+## What I got right and wrong
+
+I wrote these down before the run.
+
+| I predicted | What happened |
+|---|---|
+| About 30% of prompt tokens computed again by default | 27.6% |
+| About 30% again with thinking off | 27.4% |
+| Under 10% with history as written | 2.8% with thinking, 8.7% without |
+| Attaching the thinking changes nothing | right, on 24 turns of 24 |
+| First token after about 95 ms by default and 50 ms as written | **wrong**: 74 to 76 ms by default, 72 to 74 as written |
+| The turn-6 prompt is at least twice as long if the thinking is kept | 2.8 times |
+| After an 8,192-token answer: 1,700 ms re-rendered, 50 ms as written | 1,763 and 57 ms |
+| The same after a longer chat: 2,350 and 55 ms | 2,443 and 68 ms |
+| Thinking off, busy server: history as written gives 3 to 6% more | 3.6% and 4.9% |
+| Thinking on, 16 chats: keeping the thinking makes no difference | **wrong**: 11% slower |
+| Thinking on, 28 chats: keeping it runs out of cache and loses at least 20% | 28% slower, 7 evictions in every run |
+
+The 70 ms floor is the miss I can't explain yet. In Part 1 a fully cached prompt answered in 42 ms, and the random-token test in this part got 45. In the real chats, 95 of 96 turns took 69 ms or more, even with a perfect cache hit.
+
+## The running table
+
+Parts 1 and 2 used single requests. A chat is a different workload, and these rows can't be compared with the earlier ones. This is the 6-turn chat at 28 at once. Only answer tokens are counted, because nobody reads the thinking.
+
+| Setup | Answer tokens per second | First token on a later turn | Per million answer tokens |
+|---|---|---|---|
+| Thinking on (default) | 157 | 489 ms, then 22 s of thinking | $1.31 |
+| Thinking on, thinking kept | 112 | 389 ms, then 25 s of thinking | $1.83 |
+| Thinking off | 370 | 498 ms | $0.56 |
+| Thinking off, history as written | 388 | 328 ms | $0.53 |
+
+The spot price was $0.739 an hour this time. Thinking costs more than twice as much per answer as anything the cache does, in either direction.
+
+## Try it
+
+You need a GPU with 24 GB, such as an L4.
+
+```bash
+uv venv --python 3.12 && source .venv/bin/activate
+uv pip install vllm==0.36.0 aiohttp
+curl -O https://pyextreme.github.io/code/last-answer/chat.py
+
+vllm serve Qwen/Qwen3-4B --max-model-len 20480 --max-num-batched-tokens 2048 \
+  --enable-prompt-tokens-details --reasoning-parser qwen3
+```
+
+Then, in a second terminal:
+
+```bash
+source .venv/bin/activate
+python chat.py chat  --out runs/chat.json    # four real chats, four ways: 20 minutes
+python chat.py sweep --out runs/sweep.json   # the turn after a long answer: 3 minutes
+python chat.py load  --out runs/load.json    # 16 and 28 chats at once: 1 hour
+```
+
+My whole run took 1 hour 28 minutes and cost about $1.10. [The script](/code/last-answer/chat.py) is behind every measured number here. Turn the GPU off when you are done.
+
+## What these numbers don't cover
+
+- One 4B model on one small GPU, with one version of vLLM.
+- Four chats that I wrote, each run once. Answers were capped at 1,500 tokens, and 2 of the 48 turns with thinking hit the cap.
+- The timing and load tests use random tokens. The lengths are exact and the content is noise.
+- In the load test nobody pauses between turns, and every chat starts with a different prompt. Real chats share a system prompt and sit idle.
+- "History as written" was built by hand, token by token. The template patch gives the same prompts on my laptop, and I haven't served with it.
+- I don't test whether answers get worse when the history is sent back as written.
+- Qwen3 only. The Prefixwise record says a DeepSeek-R1 distill recomputes more than twice as much.
+
+## Next
+
+All three parts so far made the GPU do less work. Part 4 tries to make it write faster: a small model guesses the next few tokens, and the big one checks them in a single step. It is called speculative decoding, and Part 4 asks when it stops paying.
+
+## Read next
+
+- The [Prefixwise run record](https://github.com/tejachavali/prefixwise/blob/main/experiments/e_template/runs/2026-11-09-colab-l4-models.md), for the same effect on four templates.
+- Qwen's [model card](https://huggingface.co/Qwen/Qwen3-4B#best-practices), for why the thinking is left out of the history.
+- vLLM's [reasoning outputs docs](https://docs.vllm.ai/en/latest/features/reasoning_outputs/), for how the thinking is separated from the answer.
+- [Part 1](/blog/what-a-gpu-does-with-your-prompt/), for the prefix cache and what one changed token costs.
