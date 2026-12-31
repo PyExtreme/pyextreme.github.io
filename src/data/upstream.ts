@@ -16,7 +16,7 @@ export function upstreamStats(contributions: Contribution[]) {
 	).length;
 	return {
 		total: `${Math.floor(contributions.length / 10) * 10}+`,
-		merged: `${accepted + additional.pytorch + additional.inferenceReportsMergedByMaintainers}+`,
+		merged: `${Math.floor((accepted + additional.pytorch + additional.inferenceReportsMergedByMaintainers) / 10) * 10}+`,
 		open: contributions.filter(c => !isMerged(c) && c.data.status === 'PR Open').length,
 	};
 }
