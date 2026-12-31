@@ -8,8 +8,8 @@ repositoryUrl: "https://github.com/vllm-project/agentic-api"
 issueNumber: "#654"
 contributionType: "Reliability feature"
 technicalArea: "LLM serving gateway / upstream timeouts"
-status: "PR Open"
-prMerged: false
+status: "Merged"
+prMerged: true
 date: "2026-12-24"
 complexity: "Medium"
 impact: 8
@@ -21,7 +21,7 @@ stack:
   - "axum"
   - "reqwest"
 highlight: "Gave operators an opt-in deadline so a stalled non-streaming vLLM round ends in a 504 instead of hanging"
-shortSummary: "After connect, Agentic API passed a zero (no limit) timeout to both the header wait and the body read of every non-streaming upstream round, so a stalled vLLM held the request forever. I added an opt-in upstream_json_timeout_seconds setting that gives one round's send, headers and body a single deadline and fails with 504 LLM timeout, while keeping the default unbounded as an earlier maintainer review required. The test was written first and hung before the fix, mutation checks prove the wiring, and the PR is open as a draft."
+shortSummary: "After connect, Agentic API passed a zero (no limit) timeout to both the header wait and the body read of every non-streaming upstream round, so a stalled vLLM held the request forever. I added an opt-in upstream_json_timeout_seconds setting that gives one round's send, headers and body a single deadline and fails with 504 LLM timeout, while keeping the default unbounded as an earlier maintainer review required. The test was written first and hung before the fix, mutation checks prove the wiring, and the PR was merged."
 concepts:
   - "Opt-in instead of changing a settled default"
   - "One deadline across several phases"
@@ -115,7 +115,7 @@ Mutation checks: hardcoding `Duration::ZERO` at both callers made both wiring te
 
 Ran locally on macOS: `cargo test` for the core, server and llm-d crates, 3546 passed, 2 failed, 29 ignored. The 2 failures are `messages_test` cases that expect 502 for an unreachable upstream and get 504 on my Mac; they fail the same way with my change stashed. `cargo clippy -D warnings` on those crates is clean and the pre-commit hooks pass. Two rounds of independent code review ended in an approve.
 
-Left to CI: workspace-wide clippy and the `agentic-vllm` crates, which I did not run locally. All tests use a local axum mock upstream; nothing was run against a real vLLM server. The PR is a draft until the code owner is OK with the shape, and it overlaps with #666 in `fetch_response_json`, `ResponsesConfig` and the config docs, so whichever lands second needs a rebase.
+Left to CI: workspace-wide clippy and the `agentic-vllm` crates, which I did not run locally. All tests use a local axum mock upstream; nothing was run against a real vLLM server. The PR has since been merged.
 
 ## Core concepts this exercised
 
